@@ -88,6 +88,11 @@ jobs:
           context: .
           target: remote
           platforms: linux/amd64
+          # A plain single-platform manifest: the tag and the pinned digest name
+          # the same object, so cleaning untagged versions can never remove
+          # what the deployment pins.
+          provenance: false
+          sbom: false
           push: true
           tags: ${{ env.IMAGE }}:${{ needs.image-meta.outputs.tag }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
