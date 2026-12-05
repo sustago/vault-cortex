@@ -1,5 +1,7 @@
 # Fork deployment: Sustago cluster
 
+Repository: `sustago/vault-cortex` (fork of `aliasunder/vault-cortex`).
+
 Fork-only. Runs the `remote` image (Obsidian Sync + MCP server) with the vault history at `https://vault-cortex.sustago.de`, namespace `mcp-servers`.
 
 ## Layout
@@ -22,7 +24,7 @@ sops k8s/helm/secrets_prod.enc.yaml
 - `vaultPassword`: only for a vault with end-to-end encryption.
 - `mcpAuthToken`: 64 hex characters, generated. It is the password on the OAuth consent page and a bearer token that never expires.
 - `historyDeployKey`: private half of the deploy key on `tmechsner/obsidian-history` (write access).
-- age key: `~/.config/sops/age/vault-cortex-prod.age`, GitHub secret `SOPS_AGE_KEY_PROD`. CI also needs `KUBECONFIG_RAW` as a repository secret (organization secrets do not reach a personal repository).
+- age key: `~/.config/sops/age/vault-cortex-prod.age`, repository secret `SOPS_AGE_KEY_PROD`. CI uses the organization secret `KUBECONFIG_RAW`, which must be enabled for `sustago/vault-cortex`.
 
 ## Release
 
@@ -30,7 +32,7 @@ sops k8s/helm/secrets_prod.enc.yaml
 git tag v1.2.4-git.1 && git push origin v1.2.4-git.1
 ```
 
-The tag's version part must match `package.json`'s upstream version. CI pushes `ghcr.io/tmechsner/vault-cortex:1.2.4-git.1`, deploys with `--wait --timeout 20m` (the first boot runs a full Sync and index rebuild before `/healthz` answers) and commits tag and digest to `values_prod.yaml`.
+The tag's version part must match `package.json`'s upstream version. CI pushes `ghcr.io/sustago/vault-cortex:1.2.4-git.1`, deploys with `--wait --timeout 20m` (the first boot runs a full Sync and index rebuild before `/healthz` answers) and commits tag and digest to `values_prod.yaml`.
 
 ## Checks after a deploy
 

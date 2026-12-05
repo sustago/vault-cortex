@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/tmechsner/vault-cortex
+  repository: ghcr.io/sustago/vault-cortex
   # Set per environment (values_prod.yaml); CI pins tag and digest after a build.
   tag: ""
   digest: ""
