@@ -15,6 +15,7 @@ import type { OAuthServerProvider } from "@modelcontextprotocol/sdk/server/auth/
 import type { SearchIndex } from "../search/search-index.js"
 import type { VaultConfig } from "../config.js"
 import { computeEnabledToolNames, registerTools } from "./tool-definitions.js"
+import type { WriteHistory } from "./tool-definitions.js"
 import { registerPrompts } from "./prompt-definitions.js"
 import { TOOL_REGISTRY } from "./tool-registry.js"
 import type { ToolName } from "./tool-registry.js"
@@ -33,6 +34,8 @@ type McpRouterOptions = {
   /** Whether /mcp rate-limits failed sign-in attempts. server.ts turns it
    *  on only for an MCP_AUTH_TOKEN short enough to guess. */
   failedAuthLimiterEnabled: boolean
+  /** The vault history write tool calls are recorded in, when it is on. */
+  history?: WriteHistory | undefined
 }
 
 // How many 401 answers a minute one client IP (an IPv6 client by its /56)
@@ -158,6 +161,7 @@ export const createMcpRouter = ({
   config,
   serverUrl,
   failedAuthLimiterEnabled,
+  history,
 }: McpRouterOptions): Router => {
   const router = Router()
   // MCP spec: a 401 MUST carry WWW-Authenticate with a resource_metadata
@@ -399,6 +403,7 @@ export const createMcpRouter = ({
       pdfExtractor,
       logger: sessionLogger,
       config,
+      history,
     })
     registerPrompts({
       server,

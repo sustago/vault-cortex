@@ -2,7 +2,7 @@ import { describe, it, expect, onTestFinished, vi } from "vitest"
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
-import { dirname, join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import { tmpdir } from "node:os"
 import { promisify } from "node:util"
 import { createGitHistory, HistoryUnavailableError, sshCommandFor } from "../git-history.js"
@@ -524,6 +524,29 @@ describe("sshCommandFor", () => {
   it("quotes a single quote in a path", () => {
     expect(sshCommandFor({ keyFile: "/k'ey", knownHostsFile: "/kh" })).toBe(
       "ssh -i '/k'\\''ey' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='/kh'",
+    )
+  })
+})
+
+describe("createGitHistory", () => {
+  it("resolves a relative git dir against the working directory, not the vault", async () => {
+    const repo = await createTestRepo()
+    await writeVaultFile(repo.vault, "a.md", "a")
+
+    await historyFor(repo, { gitDir: relative(process.cwd(), repo.gitDir) }).init(logger)
+
+    expect(existsSync(join(repo.gitDir, "HEAD"))).toBe(true)
+    expect(await gitLines(repo, ["ls-files"])).toEqual(["a.md"])
+  })
+
+  it.each([
+    { label: "inside the vault", gitDirIn: (vault: string) => join(vault, ".history") },
+    { label: "the vault itself", gitDirIn: (vault: string) => vault },
+  ])("refuses a git dir $label", async ({ gitDirIn }) => {
+    const repo = await createTestRepo()
+
+    expect(() => historyFor(repo, { gitDir: gitDirIn(repo.vault) })).toThrow(
+      new Error("the vault history's git dir must be outside the vault"),
     )
   })
 })

@@ -7,7 +7,7 @@
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
-import { dirname, join } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { env } from "node:process"
 import { promisify } from "node:util"
 import { withFileLock } from "../../utils/file-write-lock.js"
@@ -32,7 +32,7 @@ export type CommitDescription = {
  *  - `recorded`: the write's changes are in a commit of their own;
  *  - `unchanged`: the write changed none of its files;
  *  - `after-commit-failed`: the write ran but its changes are not recorded. */
-type RecordedWrite<T> = {
+export type RecordedWrite<T> = {
   result: T
   outcome: "recorded" | "unchanged" | "after-commit-failed"
 }
@@ -56,7 +56,7 @@ export type GitHistoryOptions = {
   /** The git executable; defaults to `git` on PATH. */
   gitBinary?: string
   /** Where to push the history; unset means the history stays local. */
-  push?: { remote: string; sshKeyFile?: string }
+  push?: { remote: string; sshKeyFile?: string | undefined } | undefined
 }
 
 type HistoryStatus = "ok" | "degraded"
@@ -195,8 +195,26 @@ export const sshCommandFor = (params: { keyFile: string; knownHostsFile: string 
   ].join(" ")
 }
 
+/** True when `path` is `directory` or lies anywhere below it. */
+const isSameOrInside = (params: { path: string; directory: string }): boolean => {
+  const fromDirectory = relative(resolve(params.directory), resolve(params.path))
+  const leavesDirectory =
+    fromDirectory === ".." || fromDirectory.startsWith("../") || isAbsolute(fromDirectory)
+  return !leavesDirectory
+}
+
 export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
-  const { gitDir, workTree, excludePatterns } = options
+  const { excludePatterns } = options
+  // git runs inside the vault, so a relative GIT_DIR would land there; both
+  // paths are fixed against the server's own working directory instead.
+  const gitDir = resolve(options.gitDir)
+  const workTree = resolve(options.workTree)
+
+  // Inside the vault, the repository would be synced to every device and
+  // would record itself.
+  if (isSameOrInside({ path: gitDir, directory: workTree })) {
+    throw new Error("the vault history's git dir must be outside the vault")
+  }
   const gitBinary = options.gitBinary ?? "git"
   // The last operation's outcome; read by status() and set by every operation.
   let commitStatus: HistoryStatus = "ok"

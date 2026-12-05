@@ -304,6 +304,7 @@ describe("resolveDataPaths", () => {
       searchDbPath: "/data/search.db",
       oauthDbPath: "/data/oauth.db",
       modelCacheDir: "/data/models",
+      historyDir: "/data/vault-history.git",
     })
   })
 
@@ -315,6 +316,7 @@ describe("resolveDataPaths", () => {
         searchDbPath: "/persist/data/index.db",
         oauthDbPath: "/persist/data/oauth.db",
         modelCacheDir: "/persist/data/models",
+        historyDir: "/persist/data/vault-history.git",
       },
     },
     {
@@ -324,6 +326,7 @@ describe("resolveDataPaths", () => {
         searchDbPath: ".data/index.db",
         oauthDbPath: ".data/oauth.db",
         modelCacheDir: ".data/models",
+        historyDir: ".data/vault-history.git",
       },
     },
     {
@@ -333,10 +336,11 @@ describe("resolveDataPaths", () => {
         searchDbPath: "index.db",
         oauthDbPath: "./oauth.db",
         modelCacheDir: "./models",
+        historyDir: "./vault-history.git",
       },
     },
   ])(
-    "puts the OAuth database and the search models beside INDEX_DB_PATH when it is $label",
+    "puts the OAuth database, the search models and the vault history beside INDEX_DB_PATH when it is $label",
     ({ indexDbPathSetting, expectedPaths }) => {
       expect(resolveDataPaths(indexDbPathSetting)).toEqual(expectedPaths)
     },
