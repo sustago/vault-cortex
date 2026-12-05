@@ -56,6 +56,7 @@ FROM node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc
 WORKDIR /app
 # tini: PID 1 that forwards SIGTERM so SQLite WAL closes cleanly (local
 # target; the remote target's s6 /init takes over PID 1 duties there).
+# git + openssh-client: the optional vault history (commits, push over SSH).
 # libstdc++6 is pre-installed on Debian slim — no extra install needed.
 # node:24-trixie-slim ships a `node` user at UID 1000 — the local target runs
 # as it; the remote target replaces it with `obsidian` at the same UID/GID.
@@ -65,7 +66,7 @@ WORKDIR /app
 # Docker layer cache daily in CI so security patches stay current even
 # when the Dockerfile hasn't changed.
 ARG APT_UPGRADE_DATE
-RUN apt-get update -qq && apt-get upgrade -y && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -qq && apt-get upgrade -y && apt-get install -y --no-install-recommends tini git openssh-client && rm -rf /var/lib/apt/lists/*
 # VAULT_PATH and INDEX_DB_PATH are deliberately NOT set here: the remote
 # target's init-derive-env supplies them at boot (defaults, or paths under
 # STORAGE_ROOT in single-volume mode) and can only tell "unset" from
