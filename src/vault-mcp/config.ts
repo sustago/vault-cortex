@@ -1,5 +1,6 @@
 /** Centralized config — reads env vars once, validates, exports typed config. */
 
+import { isAbsolute } from "node:path"
 import { z } from "zod"
 import envVar from "env-var"
 import { DateTime } from "luxon"
@@ -196,6 +197,27 @@ export type VaultConfig = Readonly<{
    *  trash setting are swept — Obsidian's own trash entries are never
    *  touched. */
   trashRetentionDays: number | null
+  /** When true, every write tool call is committed to a git repository kept
+   *  outside the vault, after a commit of the changes that arrived before it.
+   *  Always false in read-only mode, which never writes. Set via
+   *  GIT_HISTORY_ENABLED. */
+  gitHistoryEnabled: boolean
+  /** Absolute path of the history's git dir; undefined means the server's
+   *  default beside its other data. Set via GIT_HISTORY_DIR. */
+  gitHistoryDir: string | undefined
+  /** Where the history is pushed; undefined keeps it local. Set via
+   *  GIT_HISTORY_REMOTE. */
+  gitHistoryRemote: string | undefined
+  /** Seconds between pushes. Set via GIT_HISTORY_PUSH_INTERVAL. */
+  gitHistoryPushIntervalSeconds: number
+  /** When true, a write is refused while its history commit cannot be made.
+   *  Set via GIT_HISTORY_REQUIRED. */
+  gitHistoryRequired: boolean
+  /** Absolute path of the SSH key for the push. Set via GIT_HISTORY_SSH_KEY_FILE. */
+  gitHistorySshKeyFile: string | undefined
+  /** gitignore patterns kept out of the history (comma-separated). Set via
+   *  GIT_HISTORY_EXCLUDE. */
+  gitHistoryExclude: ReadonlyArray<string>
 }>
 
 // ── Loader ─────────────────────────────────────────────────────
@@ -207,6 +229,60 @@ const requireNonZero = (name: string, value: number): number => {
     throw new Error(`env-var: "${name}" must be greater than 0`)
   }
   return value
+}
+
+type GitHistorySettings = Pick<
+  VaultConfig,
+  | "gitHistoryEnabled"
+  | "gitHistoryDir"
+  | "gitHistoryRemote"
+  | "gitHistoryPushIntervalSeconds"
+  | "gitHistoryRequired"
+  | "gitHistorySshKeyFile"
+  | "gitHistoryExclude"
+>
+
+const readGitHistorySettings = (params: {
+  env: Record<string, string | undefined>
+  readOnlyMode: boolean
+}): GitHistorySettings => {
+  const { env, readOnlyMode } = params
+
+  const optionalAbsolutePath = (name: string): string | undefined => {
+    const value = env[name]?.trim()
+
+    if (!value) return undefined
+    if (!isAbsolute(value)) throw new Error(`env-var: "${name}" must be an absolute path`)
+    return value
+  }
+
+  // Read-only mode never writes, so it has no writes to record.
+  const gitHistoryEnabled =
+    envVar.from(env).get("GIT_HISTORY_ENABLED").default("false").asBool() && !readOnlyMode
+  const gitHistoryDir = optionalAbsolutePath("GIT_HISTORY_DIR")
+  const gitHistoryRemote = env.GIT_HISTORY_REMOTE?.trim() || undefined
+  // Five minutes batches a working session's writes into a few pushes while a
+  // lost volume still loses at most five minutes of history.
+  const gitHistoryPushIntervalSeconds = requireNonZero(
+    "GIT_HISTORY_PUSH_INTERVAL",
+    envVar.from(env).get("GIT_HISTORY_PUSH_INTERVAL").default("300").asIntPositive(),
+  )
+  const gitHistoryRequired = envVar.from(env).get("GIT_HISTORY_REQUIRED").default("false").asBool()
+  const gitHistorySshKeyFile = optionalAbsolutePath("GIT_HISTORY_SSH_KEY_FILE")
+  const gitHistoryExcludeRaw = env.GIT_HISTORY_EXCLUDE?.trim()
+  const gitHistoryExclude = gitHistoryExcludeRaw
+    ? splitCommaSeparatedValues(gitHistoryExcludeRaw)
+    : []
+
+  return {
+    gitHistoryEnabled,
+    gitHistoryDir,
+    gitHistoryRemote,
+    gitHistoryPushIntervalSeconds,
+    gitHistoryRequired,
+    gitHistorySshKeyFile,
+    gitHistoryExclude,
+  }
 }
 
 /** Loads and validates config from env vars. Pass a custom env record
@@ -320,6 +396,8 @@ export const loadConfig = (env: Record<string, string | undefined> = process.env
 
   const obsidianSyncEnabled = envVar.from(env).get("OBSIDIAN_SYNC").default("false").asBool()
 
+  const gitHistory = readGitHistorySettings({ env, readOnlyMode })
+
   return Object.freeze({
     memoryEnabled,
     fileToolsEnabled,
@@ -341,5 +419,6 @@ export const loadConfig = (env: Record<string, string | undefined> = process.env
     maxPdfRenderPages,
     trashRetentionDays,
     obsidianSyncEnabled,
+    ...gitHistory,
   })
 }
