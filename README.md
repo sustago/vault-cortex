@@ -476,7 +476,7 @@ Off by default. `GIT_HISTORY_ENABLED=true` records every agent change in a git r
 
 - **One commit per agent write**, naming the client, the tool and the note, never the note text. Your own edits from Obsidian or Sync get separate `sync: external changes` commits.
 - **Recover** an overwritten, edited or deleted note with plain git, then copy it back for Sync to distribute: `git --git-dir=/data/vault-history.git show <commit>:"Projects/Plan.md"`. `vault_note_history` lists a note's commits.
-- **Never blocks a write**: when git fails, `/healthz` reports the history as degraded. `GIT_HISTORY_REQUIRED=true` refuses writes instead. Design: [ARCHITECTURE.md](./ARCHITECTURE.md#vault-history).
+- **A git failure never fails a write**: `/healthz` then reports the history as degraded. `GIT_HISTORY_REQUIRED=true` refuses writes instead. Design: [ARCHITECTURE.md](./ARCHITECTURE.md#vault-history).
 
 ---
 

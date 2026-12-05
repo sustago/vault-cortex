@@ -1769,7 +1769,10 @@ Opt-in (`GIT_HISTORY_ENABLED`, off under `READONLY_MODE`): every call to a write
 **Staging rules.**
 
 - Touched files are the tool's path arguments, the backlink notes a move rewrote, and a memory file. Edits Sync makes to other files in the meantime stay out of the commit and land in the next `sync:` commit.
+- Staging matches the named files against `git status` case- and normalization-folded, so a call that opened `projects/plan.md` as the stored `Projects/Plan.md` still commits it, and a name that matches no changed file (a failed call, an excluded file) stages nothing.
 - Known limit: an edit Sync makes to the same file during the call lands in the client's commit.
+- Known limit: the lock is held while the first snapshot of a large vault is committed, so writes made meanwhile wait for it (each git command times out after five minutes).
+- Known limit: a folder inside the vault that holds its own `.git` is recorded as a submodule link, not by content; one without commits makes every `git add` fail and the history degraded. Obsidian Sync never transfers `.git`, so this concerns bind-mounted vaults only.
 - A write that changed nothing makes no commit.
 
 **Attribution.**
