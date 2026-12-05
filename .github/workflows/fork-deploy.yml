@@ -35,6 +35,10 @@ jobs:
           restore-keys: npm-${{ runner.os }}-
 
       - run: npm ci
+        # As upstream's ci.yml: onnxruntime-node's postinstall would otherwise
+        # download CUDA binaries on linux/x64, which the tests never use.
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
       - run: npm run build:server
       - run: npm test
 
