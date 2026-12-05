@@ -14,14 +14,24 @@ import type {
   RegisterGatedTool,
   ToolInputObject,
   ToolRegistrationContext,
+  WriteHistory,
 } from "./tools/tool-helpers.js"
 import type { ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js"
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js"
+import type {
+  CallToolResult,
+  ServerNotification,
+  ServerRequest,
+} from "@modelcontextprotocol/sdk/types.js"
+import { HistoryUnavailableError } from "../vault-operations/git-history.js"
+import { cleanClientName, describeToolWrite } from "./write-history.js"
 import { registerVaultCrudTools } from "./tools/vault-crud-tools.js"
 import { registerSearchTools } from "./tools/search-tools.js"
 import { registerMemoryTools } from "./tools/memory-tools.js"
 import { registerDailyNoteTools } from "./tools/daily-note-tools.js"
 import { registerTaskTools } from "./tools/task-tools.js"
 import { registerAssetTools } from "./tools/asset-tools.js"
+import { registerHistoryTools } from "./tools/history-tools.js"
 
 /** One AND-chain of independent predicates over the registry decides the
  *  tool surface. Each axis contributes one predicate: the flag-gated groups
@@ -32,6 +42,7 @@ import { registerAssetTools } from "./tools/asset-tools.js"
 const isEntryEnabled = (entry: RegistryEntry, config: VaultConfig): boolean => {
   if (entry.group === "memory" && !config.memoryEnabled) return false
   if (entry.group === "asset" && !config.fileToolsEnabled) return false
+  if (entry.group === "history" && !config.gitHistoryEnabled) return false
   if (config.readOnlyMode && !entry.annotations.readOnlyHint) return false
   if (config.disabledTools.has(entry.name)) return false
   return true
@@ -44,14 +55,88 @@ export const computeEnabledToolNames = (config: VaultConfig): ReadonlySet<ToolNa
   return new Set(enabledEntries.map((entry) => entry.name))
 }
 
+const HISTORY_UNAVAILABLE_TEXT = "write refused: the vault history is unavailable"
+const UNRECORDED_WRITE_WARNING =
+  "Warning: the write was applied but not recorded in the vault history."
+// The author of a write whose client gave no name, at sign-in or at connect.
+const FALLBACK_CLIENT_NAME = "mcp-client"
+
+type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>
+
+type ToolHandler<Args> = (args: Args, extra: ToolExtra) => Promise<CallToolResult>
+
+/** Wraps a write tool's handler so each call is committed to the vault
+ *  history under the calling client's name. */
+const recordInHistory = <Args extends Readonly<Record<string, unknown>>>(params: {
+  toolName: ToolName
+  handler: ToolHandler<Args>
+  history: WriteHistory
+  server: McpServer
+  config: VaultConfig
+  logger: Logger
+}): ToolHandler<Args> => {
+  const { toolName, handler, history, server, config } = params
+
+  const clientNameFor = async (clientId: string | undefined): Promise<string> => {
+    const registeredName = clientId ? await history.resolveClientName(clientId) : undefined
+    const handshakeName = server.server.getClientVersion()?.name
+    // A blank or symbol-only name counts as no name, so the next source is used.
+    const usableName = (name: string | undefined): string | undefined => {
+      return name === undefined ? undefined : cleanClientName(name)
+    }
+    return usableName(registeredName) ?? usableName(handshakeName) ?? FALLBACK_CLIENT_NAME
+  }
+
+  return async (args, extra) => {
+    const reqLogger = params.logger.child({ requestId: extra.requestId, tool: toolName })
+    const clientId = extra.authInfo?.clientId
+    const clientName = await clientNameFor(clientId)
+    const describe = (result: CallToolResult): ReturnType<typeof describeToolWrite> => {
+      return describeToolWrite({
+        toolName,
+        args,
+        result,
+        clientName,
+        clientId,
+        memoryDir: config.memoryDir,
+      })
+    }
+
+    try {
+      const recorded = await history.gitHistory.recordWrite(
+        { describe },
+        async () => handler(args, extra),
+        reqLogger,
+      )
+      const unrecordedRequiredWrite =
+        recorded.outcome === "after-commit-failed" && config.gitHistoryRequired
+
+      if (!unrecordedRequiredWrite) return recorded.result
+      return {
+        ...recorded.result,
+        content: [...recorded.result.content, { type: "text", text: UNRECORDED_WRITE_WARNING }],
+      }
+    } catch (error) {
+      if (error instanceof HistoryUnavailableError) {
+        reqLogger.warn("write refused", { reason: "history unavailable" })
+        return { isError: true, content: [{ type: "text", text: HISTORY_UNAVAILABLE_TEXT }] }
+      }
+      throw error
+    }
+  }
+}
+
 /** Binds the SDK server and the enabled set into the gate every group module
  *  registers through. See RegisterGatedTool for the contract. */
 const createGatedRegisterTool = (params: {
   server: McpServer
   enabledToolNames: ReadonlySet<ToolName>
   search: Pick<SearchIndex, "trackForegroundWork">
+  history: WriteHistory | undefined
+  config: VaultConfig
+  logger: Logger
 }): RegisterGatedTool => {
-  const { server, enabledToolNames, search } = params
+  const { server, enabledToolNames, search, history } = params
 
   return (name, config, handler) => {
     const entry = TOOL_REGISTRY_BY_NAME.get(name)
@@ -68,6 +153,18 @@ const createGatedRegisterTool = (params: {
       // The async wrapper turns a handler's synchronous result into a promise
       return search.trackForegroundWork(async () => handler(args, extra))
     }
+    // Read-only tools never change the vault, so only writers are recorded.
+    const recordedHandler: typeof handler =
+      history && !entry.annotations.readOnlyHint
+        ? recordInHistory({
+            toolName: name,
+            handler: async (args, extra) => trackedHandler(args, extra),
+            history,
+            server,
+            config: params.config,
+            logger: params.logger,
+          })
+        : trackedHandler
 
     // Type inference picks the raw shape for InputArgs; no tool has an output schema
     server.registerTool<ZodRawShapeCompat, ToolInputObject<typeof config.inputSchema>>(
@@ -77,7 +174,7 @@ const createGatedRegisterTool = (params: {
         inputSchema: createStrictInputObject(config.inputSchema),
         annotations: entry.annotations,
       },
-      trackedHandler,
+      recordedHandler,
     )
   }
 }
@@ -95,6 +192,7 @@ const GROUP_REGISTRARS: readonly (readonly [
   ["daily-note", registerDailyNoteTools],
   ["task", registerTaskTools],
   ["asset", registerAssetTools],
+  ["history", registerHistoryTools],
 ]
 
 export const registerTools = (params: {
@@ -104,6 +202,8 @@ export const registerTools = (params: {
   pdfExtractor: PdfExtractor
   logger: Logger
   config: VaultConfig
+  /** Set when GIT_HISTORY_ENABLED is on and the server is not read-only. */
+  history?: WriteHistory | undefined
 }): void => {
   const enabledToolNames = computeEnabledToolNames(params.config)
   const availability = createToolAvailability(enabledToolNames)
@@ -117,12 +217,16 @@ export const registerTools = (params: {
       server: params.server,
       enabledToolNames,
       search: params.search,
+      history: params.history,
+      config: params.config,
+      logger: params.logger,
     }),
     vaultPath: params.vaultPath,
     search: params.search,
     pdfExtractor: params.pdfExtractor,
     logger: params.logger,
     config: params.config,
+    history: params.history,
   }
 
   const groupHasEnabledTools = (group: ToolGroup): boolean => {

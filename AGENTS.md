@@ -452,7 +452,10 @@ log would produce N lines during a vault rebuild (one per note), it's
 - `/healthz` needs no sign-in, so never add deployment settings or host
   details to its response. The full server returns `{ ok: true }`, and
   setup mode adds `mode: "setup"` so the setup page can tell when the full
-  server is back.
+  server is back. With `GIT_HISTORY_ENABLED`, the full server adds
+  `history: "ok" | "degraded"`: a monitor needs it to see a history that
+  stopped recording, and the field carries a state, never a path, a remote
+  or an error.
 
 ## Platform
 

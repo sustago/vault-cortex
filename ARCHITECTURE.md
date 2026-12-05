@@ -14,7 +14,7 @@ Cursor, OpenCode — can read, write, and search your vault from anywhere.
 - [MCP Tools](#mcp-tools) — [Properties](#property-discovery--daily-notes) · [Memory](#memory) · [Files](#files) · [Tasks](#tasks)
 - [MCP Prompts](#mcp-prompts)
 - [Hybrid Search](#hybrid-search)
-- [Infrastructure](#infrastructure) — [Auth](#auth-oauth-21--defense-in-depth) · [Container Startup](#container-startup) · [Data Integrity](#data-integrity)
+- [Infrastructure](#infrastructure) — [Auth](#auth-oauth-21--defense-in-depth) · [Container Startup](#container-startup) · [Data Integrity](#data-integrity) · [Vault History](#vault-history)
 - [Cost](#cost)
 - [Key Decisions](#key-decisions)
 
@@ -1753,6 +1753,46 @@ Docker hardening, and durability seatbelts above.
 - **Ambiguity guard on delete**: `deleteMemory` refuses to delete when
   more than one line matches — forces the caller to disambiguate rather
   than silently deleting the wrong entry.
+
+### Vault history
+
+Opt-in (`GIT_HISTORY_ENABLED`, off under `READONLY_MODE`): every call to a write tool becomes a git commit in a repository whose git dir is outside the vault (`GIT_HISTORY_DIR`, default `vault-history.git` beside the index database) and whose work tree is the vault. Nothing is written into the vault, so nothing reaches Obsidian Sync. Code: `vault-operations/git-history.ts`, `mcp-core/write-history.ts`.
+
+**Wrap point.** `tool-definitions.ts` wraps each handler whose registry annotation has `readOnlyHint: false` (`recordInHistory`), so a new write tool is recorded without touching its group module. Read-only tools never commit.
+
+**Per write, under one in-process lock:**
+
+1. Commit uncommitted changes as `sync: external changes` (author `Obsidian Sync <obsidian-sync@vault-cortex.invalid>`). The first commit is `sync: initial snapshot`; the commit after a failed step 3 is titled `sync: external changes (includes an unrecorded MCP write)`.
+2. Run the tool.
+3. Stage only the files the tool touched and commit them with the client as author. Committer is `vault-cortex`.
+
+**Staging rules.**
+
+- Touched files are the tool's path arguments, the backlink notes a move rewrote, and a memory file. Edits Sync makes to other files in the meantime stay out of the commit and land in the next `sync:` commit.
+- Staging matches the named files against `git status` case- and normalization-folded, so a call that opened `projects/plan.md` as the stored `Projects/Plan.md` still commits it, and a name that matches no changed file (a failed call, an excluded file) stages nothing.
+- Known limit: an edit Sync makes to the same file during the call lands in the client's commit.
+- Known limit: the lock is held while the first snapshot of a large vault is committed, so writes made meanwhile wait for it (each git command times out after five minutes).
+- Known limit: a folder inside the vault that holds its own `.git` is recorded as a submodule link, not by content; one without commits makes every `git add` fail and the history degraded. Obsidian Sync never transfers `.git`, so this concerns bind-mounted vaults only.
+- A write that changed nothing makes no commit.
+
+**Attribution.**
+
+- Subject `<client>: <tool> <path>`; moves read `<client>: vault_move_note Old.md → New.md (+N linked notes)`; failed calls get the suffix "(failed)".
+- Trailers: `Tool:`, `MCP-Client-Id:` (OAuth client id) and `Args:`. `Args:` keeps structural arguments (path, section, operation) verbatim and reduces note text to `<N chars>`.
+- Client name: the name an OAuth client registered with, else the name sent on connect (Claude Code with the static token), else `mcp-client`.
+
+**Exclusions.** A managed block in the git dir's `info/exclude` is rewritten on every start; lines outside it are kept. It excludes `.trash/`, `.*.tmp` (atomic-write temp files), `.obsidian/.sync.lock`, `.obsidian/workspace*.json`, `.obsidian/cache` and the gitignore patterns in `GIT_HISTORY_EXCLUDE`.
+
+**Failure semantics.**
+
+- A git failure never fails a write: it is logged at `warn` as `git_history_failed`, and `/healthz` answers `{"ok":true,"history":"degraded"}` (`"ok"` while healthy; plain `{"ok":true}` when off).
+- With `GIT_HISTORY_REQUIRED=true`, a failed step 1 refuses the write (`write refused: the vault history is unavailable`), and a failed step 3 returns the result plus a warning that the write was not recorded.
+
+**Push (optional).** With `GIT_HISTORY_REMOTE`, a timer pushes the current commit to the remote's `main` every `GIT_HISTORY_PUSH_INTERVAL` seconds when it changed since the last push. Pushes are never forced and never in the request path; a failed push is logged and marks the history degraded. `GIT_HISTORY_SSH_KEY_FILE` supplies the key, and the host key is pinned in `known_hosts` inside the git dir on first contact. Logs say only whether a remote is set.
+
+**Boot checks.** `GIT_HISTORY_DIR` must be absolute (config error otherwise) and outside the vault (boot fails otherwise). The images install `git` and `openssh-client` in the shared `base` stage.
+
+Recovery is manual with plain git; there is deliberately no restore tool.
 
 ## Cost
 

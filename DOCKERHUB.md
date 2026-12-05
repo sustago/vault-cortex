@@ -99,6 +99,7 @@ See the [full Quick Start guide](https://github.com/aliasunder/vault-cortex#quic
 |  | `vault_write_file` | Create or replace a canvas, Base, or other text file, checked for valid JSON or YAML first |
 |  | `vault_delete_file` | Delete a non-markdown file — trashed per Obsidian's "Deleted files" setting, permanent under Sync (protected paths enforced) |
 |  | `vault_list_files` | Browse the vault's non-markdown files with sizes and per-extension counts, filtered by folder, extension or glob |
+| **History** | `vault_note_history` | A note's recorded changes, also across renames and deletes (needs `GIT_HISTORY_ENABLED`) |
 | **Daily Notes** | `vault_get_daily_note` | Today's (or any date's) daily note |
 
 ---
@@ -168,6 +169,13 @@ All settings are environment variables with sensible defaults. Some defaults der
 | `TRASH_RETENTION_DAYS` | — | `30` | Days a note or file deleted under Obsidian's default "Move to system trash" setting stays in `.trash/` before the server cleans it up. Set `none` to keep them forever. Only the notes and files the server itself moved there are cleaned up. Unused with Obsidian Sync (the remote image), whose deletes are permanent and recoverable from Sync's version history. |
 | `TRUST_PROXY_HOPS` | — | `0` | Number of trusted reverse-proxy hops used to derive the client IP from `X-Forwarded-For` (OAuth rate limiting, request logs). Set `1` when exactly one proxy you control sits in front of the server (Caddy, nginx, Cloudflare Tunnel) and nothing else can reach the server's port. With `0`, injected forwarding headers are ignored. |
 | `TRUST_FORWARDED_HOPS` | — | `0` | How many trailing `for=` entries in the [RFC 7239](https://www.rfc-editor.org/rfc/rfc7239) `Forwarded` header belong to proxies you control. `0` ignores the header; `1` when the proxy in front writes it (e.g. AWS API Gateway) and is the only way to reach the server; `2` when a CDN fronts that proxy and is the only way to reach it. |
+| `GIT_HISTORY_ENABLED` | — | `false` | `true` commits every agent write to a git history outside the vault ([Vault history](https://github.com/aliasunder/vault-cortex#vault-history)); off in read-only mode |
+| `GIT_HISTORY_DIR` | — | `/data/vault-history.git` | Absolute git dir path, outside the vault |
+| `GIT_HISTORY_EXCLUDE` | — | — | gitignore patterns (comma-separated) left out |
+| `GIT_HISTORY_REQUIRED` | — | `false` | `true` refuses writes the history cannot record |
+| `GIT_HISTORY_REMOTE` | — | — | Private repository the history is pushed to (`git@github.com:…`) |
+| `GIT_HISTORY_SSH_KEY_FILE` | — | — | Path of the SSH deploy key for the push |
+| `GIT_HISTORY_PUSH_INTERVAL` | — | `300` | Seconds between pushes |
 
 ## Deployment Options
 

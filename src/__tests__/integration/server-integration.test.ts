@@ -12,8 +12,11 @@
 
 import { describe, it, expect, beforeAll, afterAll, onTestFinished, vi } from "vitest"
 import { DateTime } from "luxon"
-import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import Database from "better-sqlite3"
 import { fileExists } from "../../utils/fs.js"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -2817,4 +2820,151 @@ describe("session limit", () => {
     const freshClient = await connectClient()
     expect(await toolNames(freshClient)).toEqual(evictedClientToolNames)
   }, 60_000)
+})
+
+describe("GIT_HISTORY_ENABLED=true", () => {
+  /** git log of the history repository the server keeps in its data dir. */
+  const historyLog = async (dataDir: string, format: string): Promise<string[]> => {
+    const { stdout } = await promisify(execFile)(
+      "git",
+      [
+        "-c",
+        "core.quotepath=false",
+        "--git-dir",
+        join(dataDir, "vault-history.git"),
+        "log",
+        `--format=${format}`,
+      ],
+      { env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } },
+    )
+    return stdout.split("\n").filter((line) => line !== "")
+  }
+
+  it("commits a note written over HTTP under the client's name, after the vault snapshot", async () => {
+    const server = await startServer(await freePort(), { GIT_HISTORY_ENABLED: "true" })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+
+    const result = await callTool({
+      client,
+      name: "vault_write_note",
+      args: { path: "History/Written.md", body: "hello" },
+    })
+
+    expect(textContent(result)).toBe("Wrote History/Written.md")
+    expect(await historyLog(server.dataDir, "%an|%s")).toEqual([
+      "integration-test|integration-test: vault_write_note History/Written.md",
+      "Obsidian Sync|sync: initial snapshot",
+    ])
+  }, 30_000)
+
+  it("makes no commit for a read-only tool call", async () => {
+    const server = await startServer(await freePort(), { GIT_HISTORY_ENABLED: "true" })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+    await callTool({ client, name: "vault_write_note", args: { path: "History/A.md", body: "a" } })
+
+    await callTool({ client, name: "vault_read_note", args: { path: "History/A.md" } })
+
+    expect(await historyLog(server.dataDir, "%s")).toEqual([
+      "integration-test: vault_write_note History/A.md",
+      "sync: initial snapshot",
+    ])
+  }, 30_000)
+
+  it("reports the history state on /healthz", async () => {
+    const server = await startServer(await freePort(), { GIT_HISTORY_ENABLED: "true" })
+    onTestFinished(() => server.cleanup())
+
+    const response = await fetch(`http://127.0.0.1:${server.port}/healthz`)
+
+    expect(await response.json()).toEqual({ ok: true, history: "ok" })
+  }, 30_000)
+
+  it("lists a note's recorded changes over HTTP", async () => {
+    const server = await startServer(await freePort(), { GIT_HISTORY_ENABLED: "true" })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+    await callTool({ client, name: "vault_write_note", args: { path: "History/B.md", body: "1" } })
+    await callTool({
+      client,
+      name: "vault_write_note",
+      args: { path: "History/B.md", body: "2", overwrite: true },
+    })
+
+    const result = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "History/B.md" },
+    })
+    const entries: unknown = JSON.parse(textContent(result))
+
+    expect(Array.isArray(entries) ? entries.map((entry) => entry.subject) : entries).toEqual([
+      "integration-test: vault_write_note History/B.md",
+      "integration-test: vault_write_note History/B.md",
+    ])
+  }, 30_000)
+
+  it("refuses a note history path without .md and a path outside the vault", async () => {
+    const server = await startServer(await freePort(), { GIT_HISTORY_ENABLED: "true" })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+
+    const withoutExtension = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "History/B" },
+    })
+    const outsideVault = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "../outside.md" },
+    })
+
+    expect([withoutExtension.isError, textContent(withoutExtension)]).toEqual([
+      true,
+      '[Error]: path must end in ".md" (received "History/B")',
+    ])
+    expect([outsideVault.isError, textContent(outsideVault)]).toEqual([
+      true,
+      '[Error]: path traversal blocked: "../outside.md" escapes vault root',
+    ])
+  }, 30_000)
+
+  it("reports an unreadable history to the note history caller", async () => {
+    const brokenGitDir = await mkdtemp(join(tmpdir(), "vc-broken-history-"))
+    onTestFinished(() => rm(brokenGitDir, { recursive: true, force: true }))
+    await writeFile(join(brokenGitDir, "HEAD"), "not a git ref\n")
+    const server = await startServer(await freePort(), {
+      GIT_HISTORY_ENABLED: "true",
+      GIT_HISTORY_DIR: brokenGitDir,
+    })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+
+    const result = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "History/B.md" },
+    })
+
+    expect([result.isError, textContent(result)]).toEqual([
+      true,
+      "[HistoryUnavailableError]: the vault history is unavailable",
+    ])
+  }, 30_000)
+
+  it("leaves /healthz unchanged when the history is off", async () => {
+    const server = await startServer(await freePort())
+    onTestFinished(() => server.cleanup())
+
+    const response = await fetch(`http://127.0.0.1:${server.port}/healthz`)
+
+    expect(await response.json()).toEqual({ ok: true })
+  }, 30_000)
 })

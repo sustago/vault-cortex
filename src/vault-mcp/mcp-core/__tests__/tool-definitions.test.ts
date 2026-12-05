@@ -20,15 +20,28 @@ import { assetOperations } from "../../vault-operations/asset-operations.js"
 import { vaultFs } from "../../vault-operations/vault-filesystem.js"
 import { logger, type Logger } from "../../../logger.js"
 import { withBodyTags } from "../../search/__tests__/body-tag-test-helpers.js"
+import { HistoryUnavailableError } from "../../vault-operations/git-history.js"
+import type {
+  CommitDescription,
+  GitHistory,
+  NoteHistoryEntry,
+  RecordedWrite,
+} from "../../vault-operations/git-history.js"
 
-const ALL_TOOL_NAMES = Object.values(TOOL_NAMES)
+// The history group is served only with GIT_HISTORY_ENABLED, so a default
+// config serves the registry minus that group.
+const isServedByDefault = (entry: (typeof TOOL_REGISTRY)[number]): boolean => {
+  return entry.group !== "history"
+}
+
+const ALL_TOOL_NAMES = TOOL_REGISTRY.filter(isServedByDefault).map((entry) => entry.name)
 
 // Expected sets derive from the registry so a new tool joins them
 // automatically; the literal spot-checks in tool-registry.test.ts anchor the
 // classification itself, so a registry typo cannot self-certify here.
-const READ_ONLY_TOOLS = TOOL_REGISTRY.filter((entry) => entry.annotations.readOnlyHint).map(
-  (entry) => entry.name,
-)
+const READ_ONLY_TOOLS = TOOL_REGISTRY.filter(
+  (entry) => entry.annotations.readOnlyHint && isServedByDefault(entry),
+).map((entry) => entry.name)
 
 const DESTRUCTIVE_TOOLS = TOOL_REGISTRY.filter((entry) => entry.annotations.destructiveHint).map(
   (entry) => entry.name,
@@ -177,7 +190,9 @@ describe("registerTools", () => {
 
   it("registered tools and TOOL_REGISTRY entries are the same set", () => {
     const registeredNames = calls.map(([toolName]) => toolName).toSorted()
-    const registryNames = TOOL_REGISTRY.map((entry) => entry.name).toSorted()
+    const registryNames = TOOL_REGISTRY.filter(isServedByDefault)
+      .map((entry) => entry.name)
+      .toSorted()
     expect(registeredNames).toEqual(registryNames)
   })
 
@@ -4680,5 +4695,313 @@ describe("foreground tracking", () => {
       ],
       isError: true,
     })
+  })
+})
+
+describe("write history", () => {
+  it("serves vault_note_history only while the history is on", async () => {
+    const vault = await createTempVault()
+    const toolNamesOf = (registered: RegisterToolCall[]): string[] =>
+      registered.map(([toolName]) => toolName)
+
+    expect(toolNamesOf(registerWithConfig({}))).not.toContain(TOOL_NAMES.VAULT_NOTE_HISTORY)
+    expect(
+      toolNamesOf(
+        registerWithHistory({ vaultPath: vault, gitHistory: createHistoryStub().gitHistory }),
+      ),
+    ).toContain(TOOL_NAMES.VAULT_NOTE_HISTORY)
+  })
+
+  it("marks vault_note_history read-only and not destructive", async () => {
+    const vault = await createTempVault()
+    const registered = registerWithHistory({
+      vaultPath: vault,
+      gitHistory: createHistoryStub().gitHistory,
+    })
+    const call = registered.find(([toolName]) => toolName === TOOL_NAMES.VAULT_NOTE_HISTORY)
+
+    expect(call?.[1].annotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    })
+  })
+
+  it("answers vault_note_history with the note's commits as JSON, without recording a write", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub()
+    const registered = registerWithHistory({ vaultPath: vault, gitHistory: history.gitHistory })
+
+    const result = await handlerFor(registered, TOOL_NAMES.VAULT_NOTE_HISTORY)(
+      { path: "A.md" },
+      mockExtra,
+    )
+
+    expect(result).toEqual({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify([
+            {
+              hash: "abc1234",
+              date: "2026-12-05T17:00:00+01:00",
+              author: "Claude",
+              subject: "Claude: vault_write_note A.md",
+            },
+          ]),
+        },
+      ],
+    })
+    expect(history.recordedTools).toEqual([])
+  })
+
+  type HistoryStub = {
+    gitHistory: Pick<GitHistory, "recordWrite" | "noteHistory">
+    describedCommits: CommitDescription[]
+    recordedTools: string[]
+  }
+
+  /** A history that runs each write and keeps the commit it would make. */
+  const createHistoryStub = (
+    outcome: RecordedWrite<unknown>["outcome"] = "recorded",
+  ): HistoryStub => {
+    const describedCommits: CommitDescription[] = []
+    const recordedTools: string[] = []
+    const recordWrite = async <T>(
+      params: { describe: (result: T) => CommitDescription },
+      run: () => Promise<T>,
+    ): Promise<RecordedWrite<T>> => {
+      const result = await run()
+      const description = params.describe(result)
+      describedCommits.push(description)
+      recordedTools.push(description.trailers[0]?.[1] ?? "")
+      return { result, outcome }
+    }
+    const noteHistory = async (): Promise<ReadonlyArray<NoteHistoryEntry>> => [
+      {
+        hash: "abc1234",
+        date: "2026-12-05T17:00:00+01:00",
+        author: "Claude",
+        subject: "Claude: vault_write_note A.md",
+      },
+    ]
+    return { gitHistory: { recordWrite, noteHistory }, describedCommits, recordedTools }
+  }
+
+  const createTempVault = async (): Promise<string> => {
+    const vault = await mkdtemp(join(tmpdir(), "write-history-"))
+    onTestFinished(() => rm(vault, { recursive: true, force: true }))
+    return vault
+  }
+
+  const registerWithHistory = (params: {
+    vaultPath: string
+    gitHistory: Pick<GitHistory, "recordWrite" | "noteHistory">
+    env?: Record<string, string>
+    clientNames?: Readonly<Record<string, string>>
+  }): RegisterToolCall[] => {
+    const server = {
+      registerTool: vi.fn(),
+      server: { getClientVersion: () => ({ name: "test-client", version: "1.0.0" }) },
+    }
+    registerTools({
+      server: server as unknown as McpServer,
+      vaultPath: params.vaultPath,
+      pdfExtractor: unusedPdfExtractor,
+      search: stubSearchIndex(),
+      logger,
+      config: loadConfig({ GIT_HISTORY_ENABLED: "true", ...params.env }),
+      history: {
+        gitHistory: params.gitHistory,
+        resolveClientName: async (clientId) => params.clientNames?.[clientId],
+      },
+    })
+    return server.registerTool.mock.calls as RegisterToolCall[]
+  }
+
+  const handlerFor = (registered: RegisterToolCall[], name: string): RegisterToolCall[2] => {
+    const call = registered.find(([toolName]) => toolName === name)
+
+    if (!call) throw new Error(`tool not registered: ${name}`)
+    return call[2]
+  }
+
+  const mockExtra = { requestId: "test-1", sessionId: "session-1" }
+
+  it("never records a read-only tool", async () => {
+    const vault = await createTempVault()
+    await writeFile(join(vault, "A.md"), "a")
+    const history = createHistoryStub()
+    const registered = registerWithHistory({ vaultPath: vault, gitHistory: history.gitHistory })
+
+    await handlerFor(registered, TOOL_NAMES.VAULT_READ_NOTE)({ path: "A.md" }, mockExtra)
+
+    expect(history.recordedTools).toEqual([])
+  })
+
+  it("records a write under the client name from the MCP handshake", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub()
+    const registered = registerWithHistory({ vaultPath: vault, gitHistory: history.gitHistory })
+
+    await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      mockExtra,
+    )
+
+    expect(history.describedCommits).toEqual([
+      {
+        author: { name: "test-client", email: "test-client@mcp-client.invalid" },
+        subject: "test-client: vault_write_note Notes/A.md",
+        trailers: [
+          ["Tool", "vault_write_note"],
+          ["Args", 'path="Notes/A.md" body=<5 chars>'],
+        ],
+        paths: ["Notes/A.md"],
+      },
+    ])
+  })
+
+  it("records a write by an OAuth client under the name it registered", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub()
+    const registered = registerWithHistory({
+      vaultPath: vault,
+      gitHistory: history.gitHistory,
+      clientNames: { "client-1": "Claude" },
+    })
+
+    await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      {
+        ...mockExtra,
+        authInfo: { token: "t", clientId: "client-1", scopes: ["vault"] },
+      },
+    )
+
+    expect(history.describedCommits.map((commit) => [commit.subject, commit.trailers[1]])).toEqual([
+      ["Claude: vault_write_note Notes/A.md", ["MCP-Client-Id", "client-1"]],
+    ])
+  })
+
+  it("falls back to the handshake name when the registered name is blank", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub()
+    const registered = registerWithHistory({
+      vaultPath: vault,
+      gitHistory: history.gitHistory,
+      clientNames: { "client-1": " \n " },
+    })
+
+    await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      { ...mockExtra, authInfo: { token: "t", clientId: "client-1", scopes: ["vault"] } },
+    )
+
+    expect(history.describedCommits.map((commit) => commit.subject)).toEqual([
+      "test-client: vault_write_note Notes/A.md",
+    ])
+  })
+
+  it("records the write the tool actually made", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub()
+    const registered = registerWithHistory({ vaultPath: vault, gitHistory: history.gitHistory })
+
+    await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      mockExtra,
+    )
+
+    expect(await readFile(join(vault, "Notes/A.md"), "utf8")).toBe("hello\n")
+  })
+
+  it("refuses a write while the required history is unavailable", async () => {
+    const vault = await createTempVault()
+    const recordWrite = async <T>(): Promise<RecordedWrite<T>> => {
+      throw new HistoryUnavailableError()
+    }
+    const registered = registerWithHistory({
+      vaultPath: vault,
+      gitHistory: { recordWrite, noteHistory: async () => [] },
+      env: { GIT_HISTORY_REQUIRED: "true" },
+    })
+
+    const result = await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      mockExtra,
+    )
+
+    expect(result).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "write refused: the vault history is unavailable" }],
+    })
+  })
+
+  it("warns when a required history could not record a write that was applied", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub("after-commit-failed")
+    const registered = registerWithHistory({
+      vaultPath: vault,
+      gitHistory: history.gitHistory,
+      env: { GIT_HISTORY_REQUIRED: "true" },
+    })
+
+    const result = await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      mockExtra,
+    )
+
+    expect(result).toEqual({
+      content: [
+        { type: "text", text: "Wrote Notes/A.md" },
+        {
+          type: "text",
+          text: "Warning: the write was applied but not recorded in the vault history.",
+        },
+      ],
+    })
+  })
+
+  it("adds no warning when an optional history could not record a write", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub("after-commit-failed")
+    const registered = registerWithHistory({ vaultPath: vault, gitHistory: history.gitHistory })
+
+    const result = await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      mockExtra,
+    )
+
+    expect(result).toEqual({ content: [{ type: "text", text: "Wrote Notes/A.md" }] })
+  })
+
+  it("keeps a recorded write inside the search index's foreground tracking", async () => {
+    const vault = await createTempVault()
+    const search = stubSearchIndex()
+    const trackForegroundWork = vi.spyOn(search, "trackForegroundWork")
+    const history = createHistoryStub()
+    const server = {
+      registerTool: vi.fn(),
+      server: { getClientVersion: () => ({ name: "test-client", version: "1.0.0" }) },
+    }
+    registerTools({
+      server: server as unknown as McpServer,
+      vaultPath: vault,
+      pdfExtractor: unusedPdfExtractor,
+      search,
+      logger,
+      config: loadConfig({ GIT_HISTORY_ENABLED: "true" }),
+      history: { gitHistory: history.gitHistory, resolveClientName: async () => undefined },
+    })
+
+    await handlerFor(
+      server.registerTool.mock.calls as RegisterToolCall[],
+      TOOL_NAMES.VAULT_WRITE_NOTE,
+    )({ path: "Notes/A.md", body: "hello" }, mockExtra)
+
+    expect(trackForegroundWork).toHaveBeenCalledTimes(1)
+    expect(history.recordedTools).toEqual(["vault_write_note"])
   })
 })

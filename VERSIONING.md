@@ -57,10 +57,10 @@ These change only in a major release:
 - **Deployment contract** — the image name, its Docker Hub mirror and the
   tags (`:latest` is the server alone, `:remote` bundles Obsidian Sync,
   `:vX.Y.Z` and `:vX.Y.Z-remote` pin a release), the container's port
-  `8000`, the volume paths (`/vault` and `/data`, plus
+  `8000`, the volume paths (`/vault` and `/data`, the default history directory `/data/vault-history.git`, plus
   `/home/obsidian/.config` for Sync state in `:remote`, or one
   `STORAGE_ROOT` volume), the `PUID`/`PGID` settings of the `:remote`
-  image, and the HTTP routes: `/mcp`, `/healthz`, `/setup`, and the OAuth
+  image, and the HTTP routes: `/mcp`, `/healthz` (with its `history` field when the vault history is on: `ok` or `degraded`), `/setup`, and the OAuth
   routes `/authorize`, `/token`, `/register`, `/revoke`, `/oauth/decide`
   and the `/.well-known/` discovery documents
 - **CLI** — command names, flags, the files `init` writes and where it

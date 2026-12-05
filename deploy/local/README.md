@@ -413,7 +413,7 @@ To restore a trashed note or file, move it out of `.trash` by hand.
 Only `MCP_AUTH_TOKEN` and `VAULT_PATH` are required. For optional settings
 (memory folder, protected paths, orphan exclusions, file tools, read-only
 mode, per-tool disabling, daily notes folder and format, trash retention,
-timezone, log-file limits), see the [Configuration](../../README.md#configuration) section
+vault history, timezone, log-file limits), see the [Configuration](../../README.md#configuration) section
 in the main README.
 
 ## Troubleshooting

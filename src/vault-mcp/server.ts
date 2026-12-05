@@ -14,6 +14,7 @@ import { createMemoryStore } from "./vault-operations/memory-store.js"
 import { createPdfExtractor, type PdfExtractor } from "./vault-operations/pdf-extractor.js"
 import { readTaskFormatConfig } from "./vault-operations/task-format-config.js"
 import { trashSweeper } from "./vault-operations/trash-sweeper.js"
+import { createGitHistory, type GitHistory } from "./vault-operations/git-history.js"
 import { watchVaultAndBuildIndex } from "./search/file-watcher.js"
 import { createOAuthProvider } from "./oauth/oauth-provider.js"
 import { createOAuthRoutes } from "./oauth/oauth-routes.js"
@@ -94,7 +95,12 @@ export const bootstrapMemoryIfEnabled = async (
   await memoryStore.bootstrapMemoryDir({ vaultPath }, logger)
 }
 
-type DataPaths = { searchDbPath: string; oauthDbPath: string; modelCacheDir: string }
+type DataPaths = {
+  searchDbPath: string
+  oauthDbPath: string
+  modelCacheDir: string
+  historyDir: string
+}
 
 /** Where the server keeps its state: beside INDEX_DB_PATH, or in /data when it is unset. */
 export const resolveDataPaths = (indexDbPathSetting: string | undefined): DataPaths => {
@@ -109,7 +115,30 @@ export const resolveDataPaths = (indexDbPathSetting: string | undefined): DataPa
     // transformers.js's default model folder, under /app, is lost whenever the container is
     // re-created, and a server run with a PUID other than 1000 can't write it.
     modelCacheDir: `${dataDir}/models`,
+    historyDir: `${dataDir}/vault-history.git`,
   }
+}
+
+/** The vault history, when GIT_HISTORY_ENABLED is on (never in read-only mode). */
+const createConfiguredGitHistory = (params: {
+  config: VaultConfig
+  vaultPath: string
+  defaultHistoryDir: string
+}): GitHistory | undefined => {
+  const { config, vaultPath, defaultHistoryDir } = params
+
+  if (!config.gitHistoryEnabled) return undefined
+
+  const push = config.gitHistoryRemote
+    ? { remote: config.gitHistoryRemote, sshKeyFile: config.gitHistorySshKeyFile }
+    : undefined
+  return createGitHistory({
+    gitDir: config.gitHistoryDir ?? defaultHistoryDir,
+    workTree: vaultPath,
+    excludePatterns: config.gitHistoryExclude,
+    required: config.gitHistoryRequired,
+    push,
+  })
 }
 
 /** Matches `*`, `?`, or `[`, which the `:remote` init scripts' `find -path` reads as wildcards. */
@@ -158,9 +187,15 @@ export const startServer = async (): Promise<void> => {
     )
   }
 
-  const { searchDbPath, oauthDbPath, modelCacheDir } = resolveDataPaths(
+  const { searchDbPath, oauthDbPath, modelCacheDir, historyDir } = resolveDataPaths(
     env.get("INDEX_DB_PATH").asString(),
   )
+  // Created before the slow startup work, so a misplaced git dir stops the boot at once.
+  const gitHistory = createConfiguredGitHistory({
+    config,
+    vaultPath,
+    defaultHistoryDir: historyDir,
+  })
   const port = env.get("PORT").default("8000").asPortNumber()
   // The loopback default keeps a run outside Docker reachable from this
   // machine only. The Dockerfile sets HOST=0.0.0.0 for both images.
@@ -178,6 +213,9 @@ export const startServer = async (): Promise<void> => {
     trustProxyHops: config.trustProxyHops,
     trustForwardedHops: config.trustForwardedHops,
     trashRetentionDays: config.trashRetentionDays ?? "none",
+    gitHistoryEnabled: config.gitHistoryEnabled,
+    // Whether a remote is set, never the remote itself: it can carry credentials.
+    gitHistoryPushEnabled: Boolean(config.gitHistoryRemote),
   })
 
   const { embedder, reranker } = await createSearchModels(
@@ -270,7 +308,8 @@ export const startServer = async (): Promise<void> => {
     app.set("trust proxy", config.trustProxyHops)
 
     app.get("/healthz", (_req: Request, res: Response) => {
-      res.json({ ok: true })
+      // The history state is a bare ok or degraded, never a path or a reason.
+      res.json(gitHistory ? { ok: true, history: gitHistory.status() } : { ok: true })
     })
 
     // The :remote image serves the Sync sign-in page here while it has no
@@ -317,6 +356,15 @@ export const startServer = async (): Promise<void> => {
         provider: oauthProvider.provider,
         config,
         failedAuthLimiterEnabled,
+        history: gitHistory
+          ? {
+              gitHistory,
+              resolveClientName: async (clientId) => {
+                const client = await oauthProvider.provider.clientsStore.getClient(clientId)
+                return client?.client_name
+              },
+            }
+          : undefined,
       }),
     )
 
@@ -339,6 +387,16 @@ export const startServer = async (): Promise<void> => {
       // PDF text extraction for the rebuild and for held and live watcher changes waits for
       // this call, so it never delays listening.
       pdfExtractor.startIndexing()
+
+      // After listen, so committing a large vault's first snapshot never
+      // delays /healthz; writes that arrive meanwhile wait on the history lock.
+      if (gitHistory) {
+        void gitHistory.init(logger)
+        gitHistory.startPushSchedule(
+          { intervalSeconds: config.gitHistoryPushIntervalSeconds },
+          logger,
+        )
+      }
     })
     listeningServer = httpServer
 

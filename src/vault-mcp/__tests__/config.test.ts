@@ -795,3 +795,87 @@ describe("loadConfig", () => {
     })
   })
 })
+
+describe("loadConfig git history settings", () => {
+  it("keeps the git history off and unconfigured by default", () => {
+    const config = loadConfig(EMPTY_ENV)
+
+    expect({
+      gitHistoryEnabled: config.gitHistoryEnabled,
+      gitHistoryDir: config.gitHistoryDir,
+      gitHistoryRemote: config.gitHistoryRemote,
+      gitHistoryPushIntervalSeconds: config.gitHistoryPushIntervalSeconds,
+      gitHistoryRequired: config.gitHistoryRequired,
+      gitHistorySshKeyFile: config.gitHistorySshKeyFile,
+      gitHistoryExclude: config.gitHistoryExclude,
+    }).toEqual({
+      gitHistoryEnabled: false,
+      gitHistoryDir: undefined,
+      gitHistoryRemote: undefined,
+      gitHistoryPushIntervalSeconds: 300,
+      gitHistoryRequired: false,
+      gitHistorySshKeyFile: undefined,
+      gitHistoryExclude: [],
+    })
+  })
+
+  it("reads every git history setting", () => {
+    const config = loadConfig({
+      GIT_HISTORY_ENABLED: "true",
+      GIT_HISTORY_DIR: "/data/history.git",
+      GIT_HISTORY_REMOTE: "git@github.com:owner/history.git",
+      GIT_HISTORY_PUSH_INTERVAL: "120",
+      GIT_HISTORY_REQUIRED: "true",
+      GIT_HISTORY_SSH_KEY_FILE: "/secrets/deploy_key",
+      GIT_HISTORY_EXCLUDE: "*.png, *.pdf ,",
+    })
+
+    expect({
+      gitHistoryEnabled: config.gitHistoryEnabled,
+      gitHistoryDir: config.gitHistoryDir,
+      gitHistoryRemote: config.gitHistoryRemote,
+      gitHistoryPushIntervalSeconds: config.gitHistoryPushIntervalSeconds,
+      gitHistoryRequired: config.gitHistoryRequired,
+      gitHistorySshKeyFile: config.gitHistorySshKeyFile,
+      gitHistoryExclude: config.gitHistoryExclude,
+    }).toEqual({
+      gitHistoryEnabled: true,
+      gitHistoryDir: "/data/history.git",
+      gitHistoryRemote: "git@github.com:owner/history.git",
+      gitHistoryPushIntervalSeconds: 120,
+      gitHistoryRequired: true,
+      gitHistorySshKeyFile: "/secrets/deploy_key",
+      gitHistoryExclude: ["*.png", "*.pdf"],
+    })
+  })
+
+  it("turns the git history off in read-only mode", () => {
+    const config = loadConfig({ GIT_HISTORY_ENABLED: "true", READONLY_MODE: "true" })
+
+    expect(config.gitHistoryEnabled).toBe(false)
+  })
+
+  it("rejects a GIT_HISTORY_ENABLED that is not a boolean", () => {
+    expect(() => loadConfig({ GIT_HISTORY_ENABLED: "maybe" })).toThrowError(
+      'env-var: "GIT_HISTORY_ENABLED" should be either "true", "false", "TRUE", "FALSE", 1, or 0',
+    )
+  })
+
+  it("rejects a relative GIT_HISTORY_DIR", () => {
+    expect(() => loadConfig({ GIT_HISTORY_DIR: "data/history.git" })).toThrow(
+      new Error('env-var: "GIT_HISTORY_DIR" must be an absolute path'),
+    )
+  })
+
+  it("rejects a relative GIT_HISTORY_SSH_KEY_FILE", () => {
+    expect(() => loadConfig({ GIT_HISTORY_SSH_KEY_FILE: "deploy_key" })).toThrow(
+      new Error('env-var: "GIT_HISTORY_SSH_KEY_FILE" must be an absolute path'),
+    )
+  })
+
+  it("rejects a push interval of zero", () => {
+    expect(() => loadConfig({ GIT_HISTORY_PUSH_INTERVAL: "0" })).toThrow(
+      new Error('env-var: "GIT_HISTORY_PUSH_INTERVAL" must be greater than 0'),
+    )
+  })
+})
