@@ -1,12 +1,17 @@
-import { describe, it, expect, onTestFinished } from "vitest"
+import { describe, it, expect, onTestFinished, vi } from "vitest"
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { promisify } from "node:util"
-import { createGitHistory } from "../git-history.js"
-import type { GitHistoryOptions } from "../git-history.js"
+import { createGitHistory, HistoryUnavailableError } from "../git-history.js"
+import type {
+  CommitDescription,
+  GitHistory,
+  GitHistoryOptions,
+  GitIdentity,
+} from "../git-history.js"
 import { logger } from "../../../logger.js"
 
 const execFileAsync = promisify(execFile)
@@ -29,9 +34,13 @@ const writeVaultFile = async (vault: string, path: string, content: string): Pro
 
 /** Runs git against the history repo the way a person inspecting it would. */
 const gitOutput = async (repo: TestRepo, args: ReadonlyArray<string>): Promise<string> => {
-  const { stdout } = await execFileAsync("git", ["--git-dir", repo.gitDir, ...args], {
-    env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-  })
+  const { stdout } = await execFileAsync(
+    "git",
+    ["-c", "core.quotepath=false", "--git-dir", repo.gitDir, ...args],
+    {
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    },
+  )
   return stdout
 }
 
@@ -169,6 +178,265 @@ describe("gitHistory.init", () => {
 
     await history.init(logger)
 
+    expect(history.status()).toBe("ok")
+  })
+})
+
+const CLAUDE: GitIdentity = { name: "Claude", email: "claude@mcp-client.invalid" }
+
+/** A describe callback for a vault_write_note call by Claude on the given paths. */
+const describeClaudeWrite = (paths: ReadonlyArray<string> | "all"): (() => CommitDescription) => {
+  const named = paths === "all" ? "(all)" : paths.join(", ")
+  return () => ({
+    author: CLAUDE,
+    subject: `Claude: vault_write_note ${named}`,
+    trailers: [["Tool", "vault_write_note"]],
+    paths,
+  })
+}
+
+/** A history over a vault holding one committed note. */
+const createInitializedHistory = async (
+  options: Partial<GitHistoryOptions> = {},
+): Promise<{ repo: TestRepo; history: GitHistory }> => {
+  const repo = await createTestRepo()
+  await writeVaultFile(repo.vault, "base.md", "base")
+  const history = historyFor(repo, options)
+  await history.init(logger)
+  return { repo, history }
+}
+
+const namesInCommit = async (repo: TestRepo, revision: string): Promise<string[]> => {
+  return gitLines(repo, ["show", "--name-only", "--format=", revision])
+}
+
+describe("gitHistory.recordWrite", () => {
+  it("commits the external changes first, then the write", async () => {
+    const { repo, history } = await createInitializedHistory()
+    await writeVaultFile(repo.vault, "sync.md", "from another device")
+
+    const recorded = await history.recordWrite(
+      { describe: describeClaudeWrite(["ai.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "ai.md", "written by Claude")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(recorded).toEqual({ result: "done", outcome: "recorded" })
+    expect(await gitLines(repo, ["log", "--format=%an <%ae>|%s"])).toEqual([
+      "Claude <claude@mcp-client.invalid>|Claude: vault_write_note ai.md",
+      "Obsidian Sync <obsidian-sync@vault-cortex.invalid>|sync: external changes",
+      "Obsidian Sync <obsidian-sync@vault-cortex.invalid>|sync: initial snapshot",
+    ])
+    expect(await namesInCommit(repo, "HEAD")).toEqual(["ai.md"])
+    expect(await namesInCommit(repo, "HEAD~1")).toEqual(["sync.md"])
+  })
+
+  it("keeps a Sync change made during the write out of the write's commit", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["ai.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "ai.md", "written by Claude")
+        await writeVaultFile(repo.vault, "other.md", "synced meanwhile")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(await namesInCommit(repo, "HEAD")).toEqual(["ai.md"])
+    expect(await gitLines(repo, ["status", "--porcelain"])).toEqual(["?? other.md"])
+  })
+
+  it('stages every change when the paths are "all"', async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    await history.recordWrite(
+      { describe: describeClaudeWrite("all") },
+      async () => {
+        await writeVaultFile(repo.vault, "one.md", "1")
+        await writeVaultFile(repo.vault, "two.md", "2")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(await namesInCommit(repo, "HEAD")).toEqual(["one.md", "two.md"])
+  })
+
+  it("records a deleted file", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["base.md"]) },
+      async () => {
+        await rm(join(repo.vault, "base.md"))
+        return "done"
+      },
+      logger,
+    )
+
+    expect(await gitLines(repo, ["show", "--name-status", "--format=", "HEAD"])).toEqual([
+      "D\tbase.md",
+    ])
+  })
+
+  it("makes no commit for a write that changed nothing", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    const recorded = await history.recordWrite(
+      { describe: describeClaudeWrite(["base.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "base.md", "base")
+        return "unchanged"
+      },
+      logger,
+    )
+
+    expect(recorded).toEqual({ result: "unchanged", outcome: "unchanged" })
+    expect(await gitLines(repo, ["log", "--format=%s"])).toEqual(["sync: initial snapshot"])
+  })
+
+  it("writes the trailers as git trailers", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    await history.recordWrite(
+      {
+        describe: () => ({
+          author: CLAUDE,
+          subject: "Claude: vault_write_note ai.md",
+          trailers: [
+            ["Tool", "vault_write_note"],
+            ["MCP-Client-Id", "client-1"],
+          ],
+          paths: ["ai.md"],
+        }),
+      },
+      async () => {
+        await writeVaultFile(repo.vault, "ai.md", "a")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(await gitOutput(repo, ["log", "-1", "--format=%B"])).toBe(
+      "Claude: vault_write_note ai.md\n\nTool: vault_write_note\nMCP-Client-Id: client-1\n\n",
+    )
+  })
+
+  it("runs parallel writes one after another, each in its own commit", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    await Promise.all([
+      history.recordWrite(
+        { describe: describeClaudeWrite(["one.md"]) },
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 30))
+          await writeVaultFile(repo.vault, "one.md", "1")
+          return "one"
+        },
+        logger,
+      ),
+      history.recordWrite(
+        { describe: describeClaudeWrite(["two.md"]) },
+        async () => {
+          await writeVaultFile(repo.vault, "two.md", "2")
+          return "two"
+        },
+        logger,
+      ),
+    ])
+
+    expect(await gitLines(repo, ["log", "--format=%s"])).toEqual([
+      "Claude: vault_write_note two.md",
+      "Claude: vault_write_note one.md",
+      "sync: initial snapshot",
+    ])
+    expect(await namesInCommit(repo, "HEAD")).toEqual(["two.md"])
+    expect(await namesInCommit(repo, "HEAD~1")).toEqual(["one.md"])
+  })
+
+  it("stages a file name with brackets and umlauts literally, not as a pattern", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["Ideen/Über [Entwurf].md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "Ideen/Über [Entwurf].md", "a")
+        // Matches "Ideen/Über [Entwurf].md" read as a glob character class.
+        await writeVaultFile(repo.vault, "Ideen/Über E.md", "decoy")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(await namesInCommit(repo, "HEAD")).toEqual(["Ideen/Über [Entwurf].md"])
+  })
+
+  it("still runs the write when git fails and the history is optional", async () => {
+    const repo = await createTestRepo()
+    const history = historyFor(repo, { gitBinary: "/nonexistent/git" })
+    await history.init(logger)
+
+    const recorded = await history.recordWrite(
+      { describe: describeClaudeWrite(["ai.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "ai.md", "a")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(recorded).toEqual({ result: "done", outcome: "after-commit-failed" })
+    expect(existsSync(join(repo.vault, "ai.md"))).toBe(true)
+    expect(history.status()).toBe("degraded")
+  })
+
+  it("refuses the write when the history is required and the commit before it fails", async () => {
+    const repo = await createTestRepo()
+    const history = historyFor(repo, { gitBinary: "/nonexistent/git", required: true })
+    await history.init(logger)
+    const run = vi.fn(async () => "done")
+
+    await expect(
+      history.recordWrite({ describe: describeClaudeWrite(["ai.md"]) }, run, logger),
+    ).rejects.toThrow(new HistoryUnavailableError())
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it("reports a failed commit after the write and names the unrecorded write in the next commit", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    const failed = await history.recordWrite(
+      {
+        describe: () => {
+          throw new Error("describe failed")
+        },
+      },
+      async () => {
+        await writeVaultFile(repo.vault, "lost.md", "a")
+        return "done"
+      },
+      logger,
+    )
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["ai.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "ai.md", "a")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(failed).toEqual({ result: "done", outcome: "after-commit-failed" })
+    expect(await gitLines(repo, ["log", "--format=%s"])).toEqual([
+      "Claude: vault_write_note ai.md",
+      "sync: external changes (includes an unrecorded MCP write)",
+      "sync: initial snapshot",
+    ])
     expect(history.status()).toBe("ok")
   })
 })

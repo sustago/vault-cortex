@@ -16,7 +16,35 @@ import type { Logger } from "../../logger.js"
 
 const execFileAsync = promisify(execFile)
 
-type GitIdentity = { name: string; email: string }
+export type GitIdentity = { name: string; email: string }
+
+/** What to commit after a write, built from the write's own result.
+ *  `paths` names the vault-relative files the write touched; `"all"` stages
+ *  every change when the write cannot say which files it touched. */
+export type CommitDescription = {
+  author: GitIdentity
+  subject: string
+  trailers: ReadonlyArray<readonly [key: string, value: string]>
+  paths: ReadonlyArray<string> | "all"
+}
+
+/** What became of the commit after a write:
+ *  - `recorded`: the write's changes are in a commit of their own;
+ *  - `unchanged`: the write changed none of its files;
+ *  - `after-commit-failed`: the write ran but its changes are not recorded. */
+type RecordedWrite<T> = {
+  result: T
+  outcome: "recorded" | "unchanged" | "after-commit-failed"
+}
+
+/** Thrown, without running the write, when the history is required and the
+ *  commit before the write failed. */
+export class HistoryUnavailableError extends Error {
+  constructor() {
+    super("the vault history is unavailable")
+    this.name = "HistoryUnavailableError"
+  }
+}
 
 export type GitHistoryOptions = {
   gitDir: string
@@ -35,6 +63,14 @@ export type GitHistory = {
   /** Creates the repository on first use, rewrites the managed exclude block
    *  and commits whatever changed in the vault since the last commit. */
   init: (logger: Logger) => Promise<void>
+  /** Commits pending external changes, runs the write, then commits the files
+   *  `describe` names. All three run under the history lock, so concurrent
+   *  writes never share a commit. */
+  recordWrite: <T>(
+    params: { describe: (result: T) => CommitDescription },
+    run: () => Promise<T>,
+    logger: Logger,
+  ) => Promise<RecordedWrite<T>>
   status: () => HistoryStatus
 }
 
@@ -52,6 +88,10 @@ const HISTORY_COMMITTER: GitIdentity = {
 
 const INITIAL_SNAPSHOT_SUBJECT = "sync: initial snapshot"
 const EXTERNAL_CHANGES_SUBJECT = "sync: external changes"
+// Changes a write left behind when its own commit failed, so the reader of
+// the history knows the Sync author is not the whole story.
+const EXTERNAL_CHANGES_WITH_UNRECORDED_WRITE_SUBJECT =
+  "sync: external changes (includes an unrecorded MCP write)"
 
 const EXCLUDE_BLOCK_START = "# >>> vault-cortex managed (rewritten on every start)"
 const EXCLUDE_BLOCK_END = "# <<< vault-cortex managed"
@@ -134,6 +174,9 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
   const gitBinary = options.gitBinary ?? "git"
   // The last operation's outcome; read by status() and set by every operation.
   let currentStatus: HistoryStatus = "ok"
+  // Set when a write's own commit failed, so the next commit of external
+  // changes says it also holds that write.
+  let unrecordedWritePending = false
 
   const gitEnv = (author: GitIdentity): Record<string, string> => {
     return {
@@ -201,11 +244,20 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
   const commitStaged = async (params: {
     author: GitIdentity
     subject: string
+    trailers?: CommitDescription["trailers"]
   }): Promise<boolean> => {
     const staged = await stagedPaths()
 
     if (staged.length === 0) return false
-    await runGit(["commit", "--quiet", "--no-verify", "-m", params.subject], params.author)
+
+    const trailerArgs = (params.trailers ?? []).flatMap(([key, value]) => [
+      "--trailer",
+      `${key}: ${value}`,
+    ])
+    await runGit(
+      ["commit", "--quiet", "--no-verify", "-m", params.subject, ...trailerArgs],
+      params.author,
+    )
     return true
   }
 
@@ -226,10 +278,27 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
     await rm(join(gitDir, "index.lock"), { force: true })
   }
 
+  const externalChangesSubject = async (): Promise<string> => {
+    if (!(await hasCommits())) return INITIAL_SNAPSHOT_SUBJECT
+    if (unrecordedWritePending) return EXTERNAL_CHANGES_WITH_UNRECORDED_WRITE_SUBJECT
+    return EXTERNAL_CHANGES_SUBJECT
+  }
+
   const commitExternalChanges = async (): Promise<void> => {
-    const subject = (await hasCommits()) ? EXTERNAL_CHANGES_SUBJECT : INITIAL_SNAPSHOT_SUBJECT
+    const subject = await externalChangesSubject()
     await runGit(["add", "--all"])
     await commitStaged({ author: SYNC_AUTHOR, subject })
+    unrecordedWritePending = false
+  }
+
+  const stageDescribedPaths = async (paths: CommitDescription["paths"]): Promise<void> => {
+    if (paths === "all") {
+      await runGit(["add", "--all"])
+      return
+    }
+    // --ignore-missing is not valid with --all; a deleted path stages its
+    // deletion, and an excluded path is skipped by the exclude file.
+    await runGit(["add", "--all", "--", ...paths])
   }
 
   const init = async (logger: Logger): Promise<void> => {
@@ -245,8 +314,63 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
     })
   }
 
+  const commitBeforeWrite = async (logger: Logger): Promise<boolean> => {
+    try {
+      if (!existsSync(join(gitDir, "HEAD"))) await ensureRepository()
+      await commitExternalChanges()
+      currentStatus = "ok"
+      return true
+    } catch (error) {
+      currentStatus = "degraded"
+      logger.warn("git_history_failed", {
+        operation: "commit-before-write",
+        error: describeError(error),
+      })
+      return false
+    }
+  }
+
+  const commitAfterWrite = async <T>(
+    params: { describe: (result: T) => CommitDescription; result: T },
+    logger: Logger,
+  ): Promise<RecordedWrite<T>["outcome"]> => {
+    try {
+      const description = params.describe(params.result)
+      await stageDescribedPaths(description.paths)
+      const committed = await commitStaged(description)
+      return committed ? "recorded" : "unchanged"
+    } catch (error) {
+      currentStatus = "degraded"
+      unrecordedWritePending = true
+      logger.warn("git_history_failed", {
+        operation: "commit-after-write",
+        error: describeError(error),
+      })
+      return "after-commit-failed"
+    }
+  }
+
+  const recordWrite = async <T>(
+    params: { describe: (result: T) => CommitDescription },
+    run: () => Promise<T>,
+    logger: Logger,
+  ): Promise<RecordedWrite<T>> => {
+    return withFileLock(gitDir, async () => {
+      const readyForWrite = await commitBeforeWrite(logger)
+
+      // A required history refuses a write it could not separate from the
+      // changes before it; an optional one records what it can.
+      if (!readyForWrite && options.required) throw new HistoryUnavailableError()
+
+      const result = await run()
+      const outcome = await commitAfterWrite({ describe: params.describe, result }, logger)
+      return { result, outcome }
+    })
+  }
+
   return {
     init,
+    recordWrite,
     status: () => currentStatus,
   }
 }
