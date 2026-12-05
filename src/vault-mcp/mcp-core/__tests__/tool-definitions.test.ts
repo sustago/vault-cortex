@@ -4885,6 +4885,25 @@ describe("write history", () => {
     ])
   })
 
+  it("falls back to the handshake name when the registered name is blank", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub()
+    const registered = registerWithHistory({
+      vaultPath: vault,
+      gitHistory: history.gitHistory,
+      clientNames: { "client-1": " \n " },
+    })
+
+    await handlerFor(registered, TOOL_NAMES.VAULT_WRITE_NOTE)(
+      { path: "Notes/A.md", body: "hello" },
+      { ...mockExtra, authInfo: { token: "t", clientId: "client-1", scopes: ["vault"] } },
+    )
+
+    expect(history.describedCommits.map((commit) => commit.subject)).toEqual([
+      "test-client: vault_write_note Notes/A.md",
+    ])
+  })
+
   it("records the write the tool actually made", async () => {
     const vault = await createTempVault()
     const history = createHistoryStub()

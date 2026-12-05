@@ -53,7 +53,16 @@ const MEMORY_TOOLS: ReadonlySet<ToolName> = new Set([
   TOOL_NAMES.VAULT_DELETE_MEMORY,
 ])
 
-const FALLBACK_CLIENT_SLUG = "mcp-client"
+const FALLBACK_CLIENT_NAME = "mcp-client"
+// Long enough for any real client name, short enough for a one-line subject.
+const MAX_CLIENT_NAME_LENGTH = 64
+// The author of Sync commits; a client claiming it is marked as a client.
+const SYNC_AUTHOR_NAME = "obsidian sync"
+
+/** Matches C0 and C1 control characters, line breaks included. */
+const CONTROL_CHARACTERS = /\p{Cc}/gu
+/** Matches a letter or digit in any script. */
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 
@@ -62,6 +71,32 @@ const cutToLength = (value: string): string => {
 
   if (segments.length <= MAX_ARG_VALUE_LENGTH) return value
   return `${segments.slice(0, MAX_ARG_VALUE_LENGTH - 1).join("")}…`
+}
+
+/** Text from the client on one line: control characters become spaces. */
+const toOneLine = (text: string): string => {
+  return text.replace(CONTROL_CHARACTERS, " ").replace(/\s+/gu, " ").trim()
+}
+
+/** A client-supplied name fit for a commit author, or undefined when it has no
+ *  letter or digit: git refuses an empty author, and a name of symbols tells
+ *  the reader nothing. */
+export const cleanClientName = (name: string): string | undefined => {
+  const oneLine = toOneLine(name)
+
+  if (!LETTER_OR_DIGIT.test(oneLine)) return undefined
+
+  const segments = [...graphemes.segment(oneLine)].map((segment) => segment.segment)
+  return segments.slice(0, MAX_CLIENT_NAME_LENGTH).join("").trim()
+}
+
+/** The author name for a client: cleaned, and marked when it claims to be
+ *  Obsidian Sync, so the owner's own edits stay distinguishable. */
+const authorNameFor = (clientName: string): string => {
+  const cleaned = cleanClientName(clientName) ?? FALLBACK_CLIENT_NAME
+
+  if (cleaned.toLowerCase() === SYNC_AUTHOR_NAME) return `${cleaned} (MCP client)`
+  return cleaned
 }
 
 const summarizeArgValue = (key: string, value: unknown): string => {
@@ -168,7 +203,7 @@ export const clientIdentityFor = (clientName: string): GitIdentity => {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-  return { name: clientName, email: `${slug || FALLBACK_CLIENT_SLUG}@mcp-client.invalid` }
+  return { name: clientName, email: `${slug || FALLBACK_CLIENT_NAME}@mcp-client.invalid` }
 }
 
 export const describeToolWrite = (params: {
@@ -179,14 +214,15 @@ export const describeToolWrite = (params: {
   clientId: string | undefined
   memoryDir: string
 }): CommitDescription => {
-  const { toolName, args, result, clientName, clientId } = params
+  const { toolName, args, result, clientId } = params
+  const authorName = authorNameFor(params.clientName)
   const touched = touchedFiles(params)
   const failedSuffix = result.isError ? " (failed)" : ""
-  const subject = [`${clientName}: ${toolName}`, touched.label].filter(Boolean).join(" ")
+  const subject = [`${authorName}: ${toolName}`, toOneLine(touched.label)].filter(Boolean).join(" ")
   const argsSummary = summarizeArgs(args)
 
   return {
-    author: clientIdentityFor(clientName),
+    author: clientIdentityFor(authorName),
     subject: `${subject}${failedSuffix}`,
     trailers: [
       ["Tool", toolName],

@@ -377,6 +377,72 @@ describe("gitHistory.recordWrite", () => {
     expect(await namesInCommit(repo, "HEAD")).toEqual(["Ideen/Über [Entwurf].md"])
   })
 
+  it("records nothing and stays ok for a call on a path that does not exist", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    const recorded = await history.recordWrite(
+      { describe: describeClaudeWrite(["Missing.md"]) },
+      async () => "failed",
+      logger,
+    )
+
+    expect(recorded).toEqual({ result: "failed", outcome: "unchanged" })
+    expect(history.status()).toBe("ok")
+    expect(await gitLines(repo, ["log", "--format=%s"])).toEqual(["sync: initial snapshot"])
+  })
+
+  it("skips an excluded path and commits the rest of the write", async () => {
+    const { repo, history } = await createInitializedHistory({ excludePatterns: ["*.png"] })
+
+    const recorded = await history.recordWrite(
+      { describe: describeClaudeWrite(["pic.png", "a.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "pic.png", "png")
+        await writeVaultFile(repo.vault, "a.md", "a")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(recorded.outcome).toBe("recorded")
+    expect(history.status()).toBe("ok")
+    expect(await namesInCommit(repo, "HEAD")).toEqual(["a.md"])
+  })
+
+  it("stages the file a path names in another letter case", async () => {
+    const { repo, history } = await createInitializedHistory()
+
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["projects/plan.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "Projects/Plan.md", "p")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(await namesInCommit(repo, "HEAD")).toEqual(["Projects/Plan.md"])
+  })
+
+  it("stages the file a path names in another Unicode normalization", async () => {
+    const { repo, history } = await createInitializedHistory()
+    const composedName = "\u00dcber.md"
+    const decomposedName = "U\u0308ber.md"
+
+    await history.recordWrite(
+      { describe: describeClaudeWrite([decomposedName]) },
+      async () => {
+        await writeVaultFile(repo.vault, composedName, "u")
+        return "done"
+      },
+      logger,
+    )
+
+    expect((await namesInCommit(repo, "HEAD")).map((name) => name.normalize("NFC"))).toEqual([
+      composedName,
+    ])
+  })
+
   it("still runs the write when git fails and the history is optional", async () => {
     const repo = await createTestRepo()
     const history = historyFor(repo, { gitBinary: "/nonexistent/git" })

@@ -14,6 +14,7 @@ import { withFileLock } from "../../utils/file-write-lock.js"
 import { assertPathHasExtension } from "../../utils/assert-path-has-extension.js"
 import { resolveSafePath } from "./vault-filesystem.js"
 import { describeError } from "../../utils/describe-error.js"
+import { caseFoldPath } from "../../utils/case-fold-path.js"
 import type { Logger } from "../../logger.js"
 
 const execFileAsync = promisify(execFile)
@@ -128,11 +129,11 @@ const DEFAULT_EXCLUDE_PATTERNS: ReadonlyArray<string> = [
   ".obsidian/cache",
 ]
 
-// A commit over a large vault stages every file once; a minute is far past
-// that, and a hung git must not hold the history lock forever.
-const GIT_TIMEOUT_MS = 60_000
-// `git diff --name-only` over a vault-wide change lists every path.
-const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024
+// The first snapshot of a vault of several GB, or the first push of its
+// history, takes minutes; a hung git must still not hold the lock forever.
+const GIT_TIMEOUT_MS = 5 * 60_000
+// `git status` and `git diff --name-only` over a vault-wide change list every path.
+const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024
 
 /** Matches the user:password part of a URL, so a remote with credentials
  *  never reaches a log line. */
@@ -353,14 +354,39 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
     unrecordedWritePending = false
   }
 
+  /** Every changed, unignored file in the work tree, as git names it. */
+  const changedPaths = async (): Promise<string[]> => {
+    const output = await runGit([
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+      "--no-renames",
+    ])
+    // Each entry is "XY <path>": two status letters and a space, then the name.
+    return output
+      .split("\0")
+      .filter((entry) => entry !== "")
+      .map((entry) => entry.slice(3))
+  }
+
+  /** Stages the changed files the write named. Names are matched case- and
+   *  normalization-folded, because a tool opens `projects/plan.md` as the
+   *  stored `Projects/Plan.md` on a case-insensitive mount; a name that
+   *  matches nothing (a failed call, an excluded file) stages nothing. */
   const stageDescribedPaths = async (paths: CommitDescription["paths"]): Promise<void> => {
     if (paths === "all") {
       await runGit(["add", "--all"])
       return
     }
-    // --ignore-missing is not valid with --all; a deleted path stages its
-    // deletion, and an excluded path is skipped by the exclude file.
-    await runGit(["add", "--all", "--", ...paths])
+
+    const describedKeys = new Set(paths.map(caseFoldPath))
+    const touchedPaths = (await changedPaths()).filter((path) =>
+      describedKeys.has(caseFoldPath(path)),
+    )
+
+    if (touchedPaths.length === 0) return
+    await runGit(["add", "--all", "--", ...touchedPaths])
   }
 
   const init = async (logger: Logger): Promise<void> => {

@@ -24,7 +24,7 @@ import type {
   ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js"
 import { HistoryUnavailableError } from "../vault-operations/git-history.js"
-import { describeToolWrite } from "./write-history.js"
+import { cleanClientName, describeToolWrite } from "./write-history.js"
 import { registerVaultCrudTools } from "./tools/vault-crud-tools.js"
 import { registerSearchTools } from "./tools/search-tools.js"
 import { registerMemoryTools } from "./tools/memory-tools.js"
@@ -79,7 +79,12 @@ const recordInHistory = <Args extends Readonly<Record<string, unknown>>>(params:
 
   const clientNameFor = async (clientId: string | undefined): Promise<string> => {
     const registeredName = clientId ? await history.resolveClientName(clientId) : undefined
-    return registeredName ?? server.server.getClientVersion()?.name ?? FALLBACK_CLIENT_NAME
+    const handshakeName = server.server.getClientVersion()?.name
+    // A blank or symbol-only name counts as no name, so the next source is used.
+    const usableName = (name: string | undefined): string | undefined => {
+      return name === undefined ? undefined : cleanClientName(name)
+    }
+    return usableName(registeredName) ?? usableName(handshakeName) ?? FALLBACK_CLIENT_NAME
   }
 
   return async (args, extra) => {

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
-import { clientIdentityFor, describeToolWrite } from "../write-history.js"
+import { cleanClientName, clientIdentityFor, describeToolWrite } from "../write-history.js"
 import { TOOL_NAMES } from "../tool-registry.js"
 
 const textResult = (text: string): CallToolResult => ({ content: [{ type: "text", text }] })
@@ -205,6 +205,61 @@ describe("describeToolWrite", () => {
     })
 
     expect(description.subject).toBe("Claude: vault_move_note Old.md → New.md (+4 linked notes)")
+  })
+})
+
+describe("client names and paths from the client", () => {
+  const describeWith = (
+    clientName: string,
+    path = "A.md",
+  ): ReturnType<typeof describeToolWrite> => {
+    return describeToolWrite({
+      toolName: TOOL_NAMES.VAULT_WRITE_NOTE,
+      args: { path, body: "x" },
+      result: textResult("Wrote"),
+      clientName,
+      clientId: undefined,
+      memoryDir: "About Me",
+    })
+  }
+
+  it("falls back to mcp-client for an empty client name", () => {
+    expect(describeWith("").author).toEqual({
+      name: "mcp-client",
+      email: "mcp-client@mcp-client.invalid",
+    })
+  })
+
+  it("turns line breaks and other control characters in a client name into spaces", () => {
+    expect(describeWith("Evil\nTool: forged\u0000").author.name).toBe("Evil Tool: forged")
+  })
+
+  it("marks a client that calls itself Obsidian Sync", () => {
+    expect(describeWith("obsidian sync").author.name).toBe("obsidian sync (MCP client)")
+  })
+
+  it("cuts a client name to 64 characters", () => {
+    expect(describeWith("x".repeat(100)).author.name).toBe("x".repeat(64))
+  })
+
+  it("keeps a path with a line break on one subject line but stages the real name", () => {
+    const description = describeWith("Claude", "A\nB.md")
+
+    expect([description.subject, description.paths]).toEqual([
+      "Claude: vault_write_note A B.md",
+      ["A\nB.md"],
+    ])
+  })
+})
+
+describe("cleanClientName", () => {
+  it.each([
+    { label: "an empty name", name: "", expected: undefined },
+    { label: "a blank name", name: " \t ", expected: undefined },
+    { label: "a name of control characters", name: "\u0001\u0002", expected: undefined },
+    { label: "a plain name", name: "  Claude Code ", expected: "Claude Code" },
+  ])("returns $expected for $label", ({ name, expected }) => {
+    expect(cleanClientName(name)).toBe(expected)
   })
 })
 
