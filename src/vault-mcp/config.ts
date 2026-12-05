@@ -200,6 +200,15 @@ export type VaultConfig = Readonly<{
 
 // ── Loader ─────────────────────────────────────────────────────
 
+// env-var's asIntPositive admits 0, but a zero byte cap would make every
+// file read fail at runtime — reject it at startup instead.
+const requireNonZero = (name: string, value: number): number => {
+  if (value === 0) {
+    throw new Error(`env-var: "${name}" must be greater than 0`)
+  }
+  return value
+}
+
 /** Loads and validates config from env vars. Pass a custom env record
  *  for testing — defaults to process.env when omitted. */
 export const loadConfig = (env: Record<string, string | undefined> = process.env): VaultConfig => {
@@ -260,15 +269,6 @@ export const loadConfig = (env: Record<string, string | undefined> = process.env
     .parse(envVar.from(env).get("RERANK_MODE").default("blended").asString())
 
   const windowsBindMount = envVar.from(env).get("WINDOWS_MODE").default("false").asBool()
-
-  // env-var's asIntPositive admits 0, but a zero byte cap would make every
-  // file read fail at runtime — reject it at startup instead.
-  const requireNonZero = (name: string, value: number): number => {
-    if (value === 0) {
-      throw new Error(`env-var: "${name}" must be greater than 0`)
-    }
-    return value
-  }
 
   // 50 MiB — matches the most permissive prior art for MCP file reads.
   const maxFileBytes = requireNonZero(
