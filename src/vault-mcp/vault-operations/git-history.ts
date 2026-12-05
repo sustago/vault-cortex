@@ -1,0 +1,252 @@
+/** Vault history — a git repository kept outside the vault (`GIT_DIR` beside
+ *  the other server data, `GIT_WORK_TREE` the vault), so nothing of it lands in
+ *  the vault or travels through Obsidian Sync. Every operation runs under one
+ *  in-process lock keyed by the git dir, and a git failure degrades the history
+ *  instead of throwing. */
+
+import { execFile } from "node:child_process"
+import { existsSync } from "node:fs"
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
+import { env } from "node:process"
+import { promisify } from "node:util"
+import { withFileLock } from "../../utils/file-write-lock.js"
+import { describeError } from "../../utils/describe-error.js"
+import type { Logger } from "../../logger.js"
+
+const execFileAsync = promisify(execFile)
+
+type GitIdentity = { name: string; email: string }
+
+export type GitHistoryOptions = {
+  gitDir: string
+  workTree: string
+  /** gitignore patterns added to the managed exclude block. */
+  excludePatterns: ReadonlyArray<string>
+  /** When true, a write is refused while the history cannot record it. */
+  required: boolean
+  /** The git executable; defaults to `git` on PATH. */
+  gitBinary?: string
+}
+
+type HistoryStatus = "ok" | "degraded"
+
+export type GitHistory = {
+  /** Creates the repository on first use, rewrites the managed exclude block
+   *  and commits whatever changed in the vault since the last commit. */
+  init: (logger: Logger) => Promise<void>
+  status: () => HistoryStatus
+}
+
+/** The author of commits holding changes that reached the vault outside the
+ *  server, which on a Sync deployment are the owner's own edits. */
+const SYNC_AUTHOR: GitIdentity = {
+  name: "Obsidian Sync",
+  email: "obsidian-sync@vault-cortex.invalid",
+}
+
+const HISTORY_COMMITTER: GitIdentity = {
+  name: "vault-cortex",
+  email: "vault-cortex@vault-cortex.invalid",
+}
+
+const INITIAL_SNAPSHOT_SUBJECT = "sync: initial snapshot"
+const EXTERNAL_CHANGES_SUBJECT = "sync: external changes"
+
+const EXCLUDE_BLOCK_START = "# >>> vault-cortex managed (rewritten on every start)"
+const EXCLUDE_BLOCK_END = "# <<< vault-cortex managed"
+
+/** Files that change without anyone editing a note:
+ *  - `.trash/` holds deleted notes, which the history already keeps;
+ *  - `.*.tmp` are the server's atomic-write staging files;
+ *  - `.obsidian/.sync.lock` is the Sync client's lock;
+ *  - workspace and cache files record window layout and caches. */
+const DEFAULT_EXCLUDE_PATTERNS: ReadonlyArray<string> = [
+  ".trash/",
+  ".*.tmp",
+  ".obsidian/.sync.lock",
+  ".obsidian/workspace*.json",
+  ".obsidian/cache",
+]
+
+// A commit over a large vault stages every file once; a minute is far past
+// that, and a hung git must not hold the history lock forever.
+const GIT_TIMEOUT_MS = 60_000
+// `git diff --name-only` over a vault-wide change lists every path.
+const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024
+
+/** Matches the user:password part of a URL, so a remote with credentials
+ *  never reaches a log line. */
+const URL_CREDENTIALS = /(?<scheme>[a-z][a-z0-9+.-]*:\/\/)[^@/\s]+@/gi
+
+const redactUrlCredentials = (text: string): string => {
+  return text.replace(URL_CREDENTIALS, "$<scheme>***@")
+}
+
+type GitFailure = { exitCode: unknown; stderr: string }
+
+const readGitFailure = (error: unknown): GitFailure => {
+  if (typeof error !== "object" || error === null) return { exitCode: undefined, stderr: "" }
+
+  const exitCode = "code" in error ? error.code : undefined
+  const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr : ""
+  return { exitCode, stderr }
+}
+
+/** A git command that failed. The message names the subcommand, exit code and
+ *  first stderr line only: the full command line can quote note paths, and
+ *  the rethrow carries no `cause` so the original never reaches a log. */
+class GitCommandError extends Error {
+  constructor(params: { subcommand: string; error: unknown }) {
+    const { exitCode, stderr } = readGitFailure(params.error)
+    const firstStderrLine = redactUrlCredentials(stderr.split("\n")[0] ?? "").trim()
+    const detail = firstStderrLine ? `: ${firstStderrLine}` : ""
+    super(`git ${params.subcommand} failed (${String(exitCode)})${detail}`)
+    this.name = "GitCommandError"
+  }
+}
+
+const withoutManagedBlock = (lines: ReadonlyArray<string>): string[] => {
+  const start = lines.indexOf(EXCLUDE_BLOCK_START)
+  const end = lines.indexOf(EXCLUDE_BLOCK_END)
+
+  if (start === -1 || end < start) return [...lines]
+  return [...lines.slice(0, start), ...lines.slice(end + 1)]
+}
+
+const renderExcludeFile = (params: {
+  existing: string
+  excludePatterns: ReadonlyArray<string>
+}): string => {
+  const outsideLines = withoutManagedBlock(params.existing.split("\n"))
+  const keptLines = outsideLines.filter((line) => line.trim() !== "")
+  const block = [
+    EXCLUDE_BLOCK_START,
+    ...DEFAULT_EXCLUDE_PATTERNS,
+    ...params.excludePatterns,
+    EXCLUDE_BLOCK_END,
+  ]
+  return [...keptLines, ...block, ""].join("\n")
+}
+
+export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
+  const { gitDir, workTree, excludePatterns } = options
+  const gitBinary = options.gitBinary ?? "git"
+  // The last operation's outcome; read by status() and set by every operation.
+  let currentStatus: HistoryStatus = "ok"
+
+  const gitEnv = (author: GitIdentity): Record<string, string> => {
+    return {
+      PATH: env.PATH ?? "/usr/bin:/bin",
+      HOME: env.HOME ?? "/",
+      GIT_DIR: gitDir,
+      GIT_WORK_TREE: workTree,
+      // Paths are file names, never patterns: a note named `Plan [draft].md`
+      // must stage that file, not files matching a character class.
+      GIT_LITERAL_PATHSPECS: "1",
+      // The host's git configuration must not change what gets recorded.
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: author.name,
+      GIT_AUTHOR_EMAIL: author.email,
+      GIT_COMMITTER_NAME: HISTORY_COMMITTER.name,
+      GIT_COMMITTER_EMAIL: HISTORY_COMMITTER.email,
+    }
+  }
+
+  const runGit = async (
+    args: ReadonlyArray<string>,
+    author: GitIdentity = HISTORY_COMMITTER,
+  ): Promise<string> => {
+    const subcommand = args[0] ?? ""
+
+    try {
+      const { stdout } = await execFileAsync(
+        gitBinary,
+        [
+          "-c",
+          "core.quotepath=false",
+          "-c",
+          "core.autocrlf=false",
+          "-c",
+          "commit.gpgsign=false",
+          "-c",
+          "core.hooksPath=/dev/null",
+          ...args,
+        ],
+        {
+          env: gitEnv(author),
+          cwd: workTree,
+          timeout: GIT_TIMEOUT_MS,
+          maxBuffer: GIT_MAX_BUFFER_BYTES,
+        },
+      )
+      return stdout
+    } catch (error) {
+      throw new GitCommandError({ subcommand, error })
+    }
+  }
+
+  // rev-list prints nothing on an unborn branch, where rev-parse HEAD would fail.
+  const hasCommits = async (): Promise<boolean> => {
+    const output = await runGit(["rev-list", "--max-count=1", "--all"])
+    return output.trim() !== ""
+  }
+
+  const stagedPaths = async (): Promise<string[]> => {
+    const output = await runGit(["diff", "--cached", "--name-only", "-z"])
+    return output.split("\0").filter((path) => path !== "")
+  }
+
+  const commitStaged = async (params: {
+    author: GitIdentity
+    subject: string
+  }): Promise<boolean> => {
+    const staged = await stagedPaths()
+
+    if (staged.length === 0) return false
+    await runGit(["commit", "--quiet", "--no-verify", "-m", params.subject], params.author)
+    return true
+  }
+
+  const ensureRepository = async (): Promise<void> => {
+    if (!existsSync(join(gitDir, "HEAD"))) {
+      await mkdir(dirname(gitDir), { recursive: true })
+      // An empty template: no sample hooks, no default exclude file.
+      await runGit(["init", "--quiet", "--template=", "--initial-branch=main"])
+    }
+
+    const excludePath = join(gitDir, "info", "exclude")
+    const existing = existsSync(excludePath) ? await readFile(excludePath, "utf8") : ""
+    await mkdir(dirname(excludePath), { recursive: true })
+    await writeFile(excludePath, renderExcludeFile({ existing, excludePatterns }))
+
+    // Only this process writes the repository, and it holds the history lock,
+    // so a lock file now can only be left over from a killed process.
+    await rm(join(gitDir, "index.lock"), { force: true })
+  }
+
+  const commitExternalChanges = async (): Promise<void> => {
+    const subject = (await hasCommits()) ? EXTERNAL_CHANGES_SUBJECT : INITIAL_SNAPSHOT_SUBJECT
+    await runGit(["add", "--all"])
+    await commitStaged({ author: SYNC_AUTHOR, subject })
+  }
+
+  const init = async (logger: Logger): Promise<void> => {
+    await withFileLock(gitDir, async () => {
+      try {
+        await ensureRepository()
+        await commitExternalChanges()
+        currentStatus = "ok"
+      } catch (error) {
+        currentStatus = "degraded"
+        logger.warn("git_history_failed", { operation: "init", error: describeError(error) })
+      }
+    })
+  }
+
+  return {
+    init,
+    status: () => currentStatus,
+  }
+}
