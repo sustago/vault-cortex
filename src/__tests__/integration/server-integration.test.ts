@@ -12,8 +12,9 @@
 
 import { describe, it, expect, beforeAll, afterAll, onTestFinished, vi } from "vitest"
 import { DateTime } from "luxon"
-import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { tmpdir } from "node:os"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import Database from "better-sqlite3"
@@ -2880,6 +2881,82 @@ describe("GIT_HISTORY_ENABLED=true", () => {
     const response = await fetch(`http://127.0.0.1:${server.port}/healthz`)
 
     expect(await response.json()).toEqual({ ok: true, history: "ok" })
+  }, 30_000)
+
+  it("lists a note's recorded changes over HTTP", async () => {
+    const server = await startServer(await freePort(), { GIT_HISTORY_ENABLED: "true" })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+    await callTool({ client, name: "vault_write_note", args: { path: "History/B.md", body: "1" } })
+    await callTool({
+      client,
+      name: "vault_write_note",
+      args: { path: "History/B.md", body: "2", overwrite: true },
+    })
+
+    const result = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "History/B.md" },
+    })
+    const entries: unknown = JSON.parse(textContent(result))
+
+    expect(Array.isArray(entries) ? entries.map((entry) => entry.subject) : entries).toEqual([
+      "integration-test: vault_write_note History/B.md",
+      "integration-test: vault_write_note History/B.md",
+    ])
+  }, 30_000)
+
+  it("refuses a note history path without .md and a path outside the vault", async () => {
+    const server = await startServer(await freePort(), { GIT_HISTORY_ENABLED: "true" })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+
+    const withoutExtension = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "History/B" },
+    })
+    const outsideVault = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "../outside.md" },
+    })
+
+    expect([withoutExtension.isError, textContent(withoutExtension)]).toEqual([
+      true,
+      '[Error]: path must end in ".md" (received "History/B")',
+    ])
+    expect([outsideVault.isError, textContent(outsideVault)]).toEqual([
+      true,
+      '[Error]: path traversal blocked: "../outside.md" escapes vault root',
+    ])
+  }, 30_000)
+
+  it("reports an unreadable history to the note history caller", async () => {
+    const brokenGitDir = await mkdtemp(join(tmpdir(), "vc-broken-history-"))
+    onTestFinished(() => rm(brokenGitDir, { recursive: true, force: true }))
+    await writeFile(join(brokenGitDir, "HEAD"), "not a git ref\n")
+    const server = await startServer(await freePort(), {
+      GIT_HISTORY_ENABLED: "true",
+      GIT_HISTORY_DIR: brokenGitDir,
+    })
+    onTestFinished(() => server.cleanup())
+    const client = await createTestClient(server.port)
+    onTestFinished(() => client.close())
+
+    const result = await callTool({
+      client,
+      name: "vault_note_history",
+      args: { path: "History/B.md" },
+    })
+
+    expect([result.isError, textContent(result)]).toEqual([
+      true,
+      "[HistoryUnavailableError]: the vault history is unavailable",
+    ])
   }, 30_000)
 
   it("leaves /healthz unchanged when the history is off", async () => {

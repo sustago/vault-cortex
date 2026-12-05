@@ -43,6 +43,7 @@ export const TOOL_NAMES = {
   VAULT_WRITE_FILE: "vault_write_file",
   VAULT_DELETE_FILE: "vault_delete_file",
   VAULT_LIST_FILES: "vault_list_files",
+  VAULT_NOTE_HISTORY: "vault_note_history",
 } as const
 
 export type ToolName = (typeof TOOL_NAMES)[keyof typeof TOOL_NAMES]
@@ -50,7 +51,8 @@ export type ToolName = (typeof TOOL_NAMES)[keyof typeof TOOL_NAMES]
 /** Feature group a tool registers under. "memory" and "asset" are the
  *  flag-gated groups (MEMORY_ENABLED, FILE_TOOLS_ENABLED); the rest are
  *  always on. */
-export type ToolGroup = "vault-crud" | "search" | "memory" | "daily-note" | "task" | "asset"
+export type ToolGroup =
+  "vault-crud" | "search" | "memory" | "daily-note" | "task" | "asset" | "history"
 
 type ToolAnnotations = {
   readOnlyHint: boolean
@@ -296,6 +298,11 @@ export const TOOL_REGISTRY: readonly RegistryEntry[] = [
   {
     name: TOOL_NAMES.VAULT_LIST_FILES,
     group: "asset",
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: TOOL_NAMES.VAULT_NOTE_HISTORY,
+    group: "history",
     annotations: READ_ONLY_ANNOTATIONS,
   },
 ]

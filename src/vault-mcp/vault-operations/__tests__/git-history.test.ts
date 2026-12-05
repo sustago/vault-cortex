@@ -12,6 +12,7 @@ import type {
   GitHistoryOptions,
   GitIdentity,
 } from "../git-history.js"
+import { DateTime } from "luxon"
 import { logger } from "../../../logger.js"
 
 const execFileAsync = promisify(execFile)
@@ -547,6 +548,141 @@ describe("createGitHistory", () => {
 
     expect(() => historyFor(repo, { gitDir: gitDirIn(repo.vault) })).toThrow(
       new Error("the vault history's git dir must be outside the vault"),
+    )
+  })
+})
+
+/** Records a write by Claude that leaves `content` in each of `paths`. */
+const recordClaudeWrite = async (params: {
+  repo: TestRepo
+  history: GitHistory
+  paths: ReadonlyArray<string>
+  content: string
+}): Promise<void> => {
+  await params.history.recordWrite(
+    { describe: describeClaudeWrite(params.paths) },
+    async () => {
+      for (const path of params.paths) await writeVaultFile(params.repo.vault, path, params.content)
+      return "done"
+    },
+    logger,
+  )
+}
+
+describe("gitHistory.noteHistory", () => {
+  it("lists the commits that changed a note, newest first", async () => {
+    const { repo, history } = await createInitializedHistory()
+    await recordClaudeWrite({ repo, history, paths: ["A.md"], content: "first" })
+    await recordClaudeWrite({ repo, history, paths: ["B.md"], content: "other" })
+    await recordClaudeWrite({ repo, history, paths: ["A.md"], content: "second" })
+    const hashes = await gitLines(repo, ["log", "--format=%h", "--", "A.md"])
+
+    const entries = await history.noteHistory({ path: "A.md", limit: 10 }, logger)
+
+    expect(entries.map((entry) => [entry.hash, entry.author, entry.subject])).toEqual([
+      [hashes[0], "Claude", "Claude: vault_write_note A.md"],
+      [hashes[1], "Claude", "Claude: vault_write_note A.md"],
+    ])
+    expect(entries.every((entry) => DateTime.fromISO(entry.date).isValid)).toBe(true)
+  })
+
+  it("follows a note across a rename", async () => {
+    const { repo, history } = await createInitializedHistory()
+    await recordClaudeWrite({ repo, history, paths: ["Old.md"], content: "same text\n".repeat(5) })
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["Old.md", "New.md"]) },
+      async () => {
+        await rm(join(repo.vault, "Old.md"))
+        await writeVaultFile(repo.vault, "New.md", "same text\n".repeat(5))
+        return "done"
+      },
+      logger,
+    )
+
+    const entries = await history.noteHistory({ path: "New.md", limit: 10 }, logger)
+
+    expect(entries.map((entry) => entry.subject)).toEqual([
+      "Claude: vault_write_note Old.md, New.md",
+      "Claude: vault_write_note Old.md",
+    ])
+  })
+
+  it("returns at most limit commits", async () => {
+    const { repo, history } = await createInitializedHistory()
+    await recordClaudeWrite({ repo, history, paths: ["A.md"], content: "1" })
+    await recordClaudeWrite({ repo, history, paths: ["A.md"], content: "2" })
+    await recordClaudeWrite({ repo, history, paths: ["A.md"], content: "3" })
+
+    const entries = await history.noteHistory({ path: "A.md", limit: 2 }, logger)
+
+    expect(entries).toHaveLength(2)
+  })
+
+  it("returns no commits for a note the history never saw", async () => {
+    const { history } = await createInitializedHistory()
+
+    expect(await history.noteHistory({ path: "Missing.md", limit: 10 }, logger)).toEqual([])
+  })
+
+  it("returns no commits before the history exists", async () => {
+    const repo = await createTestRepo()
+
+    expect(await historyFor(repo).noteHistory({ path: "A.md", limit: 10 }, logger)).toEqual([])
+  })
+
+  it("lists the deletion and the earlier changes of a deleted note", async () => {
+    const { repo, history } = await createInitializedHistory()
+    await recordClaudeWrite({ repo, history, paths: ["Gone.md"], content: "text" })
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["Gone.md"]) },
+      async () => {
+        await rm(join(repo.vault, "Gone.md"))
+        return "done"
+      },
+      logger,
+    )
+
+    const entries = await history.noteHistory({ path: "Gone.md", limit: 10 }, logger)
+
+    expect(entries.map((entry) => entry.subject)).toEqual([
+      "Claude: vault_write_note Gone.md",
+      "Claude: vault_write_note Gone.md",
+    ])
+  })
+
+  it("reads a path the way the tools open it", async () => {
+    const { repo, history } = await createInitializedHistory()
+    await recordClaudeWrite({ repo, history, paths: ["Projects/Plan.md"], content: "p" })
+
+    const entries = await history.noteHistory({ path: "./Projects\\Plan.md", limit: 10 }, logger)
+
+    expect(entries.map((entry) => entry.subject)).toEqual([
+      "Claude: vault_write_note Projects/Plan.md",
+    ])
+  })
+
+  it("refuses a path outside the vault", async () => {
+    const { history } = await createInitializedHistory()
+
+    await expect(history.noteHistory({ path: "../outside.md", limit: 10 }, logger)).rejects.toThrow(
+      new Error('path traversal blocked: "../outside.md" escapes vault root'),
+    )
+  })
+
+  it("refuses a path that is not a note", async () => {
+    const { history } = await createInitializedHistory()
+
+    await expect(history.noteHistory({ path: "image.png", limit: 10 }, logger)).rejects.toThrow(
+      new Error('path must end in ".md" (received "image.png")'),
+    )
+  })
+
+  it("reports the history unavailable when git fails", async () => {
+    const { repo } = await createInitializedHistory()
+    const brokenHistory = historyFor(repo, { gitBinary: "/nonexistent/git" })
+
+    await expect(brokenHistory.noteHistory({ path: "A.md", limit: 10 }, logger)).rejects.toThrow(
+      new HistoryUnavailableError(),
     )
   })
 })

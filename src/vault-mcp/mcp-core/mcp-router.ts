@@ -15,7 +15,7 @@ import type { OAuthServerProvider } from "@modelcontextprotocol/sdk/server/auth/
 import type { SearchIndex } from "../search/search-index.js"
 import type { VaultConfig } from "../config.js"
 import { computeEnabledToolNames, registerTools } from "./tool-definitions.js"
-import type { WriteHistory } from "./tool-definitions.js"
+import type { WriteHistory } from "./tools/tool-helpers.js"
 import { registerPrompts } from "./prompt-definitions.js"
 import { TOOL_REGISTRY } from "./tool-registry.js"
 import type { ToolName } from "./tool-registry.js"

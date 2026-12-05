@@ -45,6 +45,11 @@ const SURFACE_AXES: readonly SurfaceAxis[] = [
     flippedValue: "false",
     label: "embedding-off",
   },
+  {
+    envVar: "GIT_HISTORY_ENABLED",
+    flippedValue: "true",
+    label: "git-history",
+  },
 ]
 
 export type SurfaceCombo = {

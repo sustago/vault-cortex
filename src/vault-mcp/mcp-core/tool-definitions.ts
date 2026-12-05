@@ -14,6 +14,7 @@ import type {
   RegisterGatedTool,
   ToolInputObject,
   ToolRegistrationContext,
+  WriteHistory,
 } from "./tools/tool-helpers.js"
 import type { ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js"
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js"
@@ -23,7 +24,6 @@ import type {
   ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js"
 import { HistoryUnavailableError } from "../vault-operations/git-history.js"
-import type { GitHistory } from "../vault-operations/git-history.js"
 import { describeToolWrite } from "./write-history.js"
 import { registerVaultCrudTools } from "./tools/vault-crud-tools.js"
 import { registerSearchTools } from "./tools/search-tools.js"
@@ -31,6 +31,7 @@ import { registerMemoryTools } from "./tools/memory-tools.js"
 import { registerDailyNoteTools } from "./tools/daily-note-tools.js"
 import { registerTaskTools } from "./tools/task-tools.js"
 import { registerAssetTools } from "./tools/asset-tools.js"
+import { registerHistoryTools } from "./tools/history-tools.js"
 
 /** One AND-chain of independent predicates over the registry decides the
  *  tool surface. Each axis contributes one predicate: the flag-gated groups
@@ -41,6 +42,7 @@ import { registerAssetTools } from "./tools/asset-tools.js"
 const isEntryEnabled = (entry: RegistryEntry, config: VaultConfig): boolean => {
   if (entry.group === "memory" && !config.memoryEnabled) return false
   if (entry.group === "asset" && !config.fileToolsEnabled) return false
+  if (entry.group === "history" && !config.gitHistoryEnabled) return false
   if (config.readOnlyMode && !entry.annotations.readOnlyHint) return false
   if (config.disabledTools.has(entry.name)) return false
   return true
@@ -51,13 +53,6 @@ const isEntryEnabled = (entry: RegistryEntry, config: VaultConfig): boolean => {
 export const computeEnabledToolNames = (config: VaultConfig): ReadonlySet<ToolName> => {
   const enabledEntries = TOOL_REGISTRY.filter((entry) => isEntryEnabled(entry, config))
   return new Set(enabledEntries.map((entry) => entry.name))
-}
-
-/** The vault history every write tool call is recorded in. */
-export type WriteHistory = {
-  gitHistory: Pick<GitHistory, "recordWrite">
-  /** The name an OAuth client registered under, looked up by its client id. */
-  resolveClientName: (clientId: string) => Promise<string | undefined>
 }
 
 const HISTORY_UNAVAILABLE_TEXT = "write refused: the vault history is unavailable"
@@ -192,6 +187,7 @@ const GROUP_REGISTRARS: readonly (readonly [
   ["daily-note", registerDailyNoteTools],
   ["task", registerTaskTools],
   ["asset", registerAssetTools],
+  ["history", registerHistoryTools],
 ]
 
 export const registerTools = (params: {
@@ -225,6 +221,7 @@ export const registerTools = (params: {
     pdfExtractor: params.pdfExtractor,
     logger: params.logger,
     config: params.config,
+    history: params.history,
   }
 
   const groupHasEnabledTools = (group: ToolGroup): boolean => {

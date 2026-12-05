@@ -11,6 +11,8 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { env } from "node:process"
 import { promisify } from "node:util"
 import { withFileLock } from "../../utils/file-write-lock.js"
+import { assertPathHasExtension } from "../../utils/assert-path-has-extension.js"
+import { resolveSafePath } from "./vault-filesystem.js"
 import { describeError } from "../../utils/describe-error.js"
 import type { Logger } from "../../logger.js"
 
@@ -61,6 +63,9 @@ export type GitHistoryOptions = {
 
 type HistoryStatus = "ok" | "degraded"
 
+/** One commit that changed a note. `date` is the author date in ISO 8601. */
+export type NoteHistoryEntry = { hash: string; date: string; author: string; subject: string }
+
 export type GitHistory = {
   /** Creates the repository on first use, rewrites the managed exclude block
    *  and commits whatever changed in the vault since the last commit. */
@@ -79,6 +84,12 @@ export type GitHistory = {
   /** Calls pushIfChanged every `intervalSeconds`, off the request path. */
   startPushSchedule: (params: { intervalSeconds: number }, logger: Logger) => void
   stop: () => void
+  /** The commits that changed the note at `path` (vault-relative), newest
+   *  first, following the note across renames; empty before the first commit. */
+  noteHistory: (
+    params: { path: string; limit: number },
+    logger: Logger,
+  ) => Promise<ReadonlyArray<NoteHistoryEntry>>
   status: () => HistoryStatus
 }
 
@@ -485,9 +496,48 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
     pushTimer = undefined
   }
 
+  // Unit separator between fields: no hash, date, name or subject holds one.
+  const NOTE_HISTORY_FORMAT = "%h%x1f%aI%x1f%an%x1f%s"
+
+  const parseNoteHistoryLine = (line: string): NoteHistoryEntry => {
+    const [hash = "", date = "", author = "", subject = ""] = line.split("\u001f")
+    return { hash, date, author, subject }
+  }
+
+  const noteHistory = async (
+    params: { path: string; limit: number },
+    logger: Logger,
+  ): Promise<ReadonlyArray<NoteHistoryEntry>> => {
+    // The path is checked as every tool checks a note path, but not for
+    // existence: a deleted note's history is the one most worth reading.
+    assertPathHasExtension(params.path, ".md")
+    const notePath = relative(workTree, resolveSafePath(workTree, params.path))
+
+    if (!existsSync(join(gitDir, "HEAD"))) return []
+
+    try {
+      const output = await runGit([
+        "log",
+        "--follow",
+        `--max-count=${params.limit}`,
+        `--format=${NOTE_HISTORY_FORMAT}`,
+        "--",
+        notePath,
+      ])
+      return output
+        .split("\n")
+        .filter((line) => line !== "")
+        .map(parseNoteHistoryLine)
+    } catch (error) {
+      logger.warn("git_history_failed", { operation: "note-history", error: describeError(error) })
+      throw new HistoryUnavailableError()
+    }
+  }
+
   return {
     init,
     recordWrite,
+    noteHistory,
     pushIfChanged,
     startPushSchedule,
     stop,

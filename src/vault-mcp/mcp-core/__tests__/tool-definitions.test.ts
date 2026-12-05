@@ -24,17 +24,24 @@ import { HistoryUnavailableError } from "../../vault-operations/git-history.js"
 import type {
   CommitDescription,
   GitHistory,
+  NoteHistoryEntry,
   RecordedWrite,
 } from "../../vault-operations/git-history.js"
 
-const ALL_TOOL_NAMES = Object.values(TOOL_NAMES)
+// The history group is served only with GIT_HISTORY_ENABLED, so a default
+// config serves the registry minus that group.
+const isServedByDefault = (entry: (typeof TOOL_REGISTRY)[number]): boolean => {
+  return entry.group !== "history"
+}
+
+const ALL_TOOL_NAMES = TOOL_REGISTRY.filter(isServedByDefault).map((entry) => entry.name)
 
 // Expected sets derive from the registry so a new tool joins them
 // automatically; the literal spot-checks in tool-registry.test.ts anchor the
 // classification itself, so a registry typo cannot self-certify here.
-const READ_ONLY_TOOLS = TOOL_REGISTRY.filter((entry) => entry.annotations.readOnlyHint).map(
-  (entry) => entry.name,
-)
+const READ_ONLY_TOOLS = TOOL_REGISTRY.filter(
+  (entry) => entry.annotations.readOnlyHint && isServedByDefault(entry),
+).map((entry) => entry.name)
 
 const DESTRUCTIVE_TOOLS = TOOL_REGISTRY.filter((entry) => entry.annotations.destructiveHint).map(
   (entry) => entry.name,
@@ -183,7 +190,9 @@ describe("registerTools", () => {
 
   it("registered tools and TOOL_REGISTRY entries are the same set", () => {
     const registeredNames = calls.map(([toolName]) => toolName).toSorted()
-    const registryNames = TOOL_REGISTRY.map((entry) => entry.name).toSorted()
+    const registryNames = TOOL_REGISTRY.filter(isServedByDefault)
+      .map((entry) => entry.name)
+      .toSorted()
     expect(registeredNames).toEqual(registryNames)
   })
 
@@ -4690,8 +4699,65 @@ describe("foreground tracking", () => {
 })
 
 describe("write history", () => {
+  it("serves vault_note_history only while the history is on", async () => {
+    const vault = await createTempVault()
+    const toolNamesOf = (registered: RegisterToolCall[]): string[] =>
+      registered.map(([toolName]) => toolName)
+
+    expect(toolNamesOf(registerWithConfig({}))).not.toContain(TOOL_NAMES.VAULT_NOTE_HISTORY)
+    expect(
+      toolNamesOf(
+        registerWithHistory({ vaultPath: vault, gitHistory: createHistoryStub().gitHistory }),
+      ),
+    ).toContain(TOOL_NAMES.VAULT_NOTE_HISTORY)
+  })
+
+  it("marks vault_note_history read-only and not destructive", async () => {
+    const vault = await createTempVault()
+    const registered = registerWithHistory({
+      vaultPath: vault,
+      gitHistory: createHistoryStub().gitHistory,
+    })
+    const call = registered.find(([toolName]) => toolName === TOOL_NAMES.VAULT_NOTE_HISTORY)
+
+    expect(call?.[1].annotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    })
+  })
+
+  it("answers vault_note_history with the note's commits as JSON, without recording a write", async () => {
+    const vault = await createTempVault()
+    const history = createHistoryStub()
+    const registered = registerWithHistory({ vaultPath: vault, gitHistory: history.gitHistory })
+
+    const result = await handlerFor(registered, TOOL_NAMES.VAULT_NOTE_HISTORY)(
+      { path: "A.md" },
+      mockExtra,
+    )
+
+    expect(result).toEqual({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify([
+            {
+              hash: "abc1234",
+              date: "2026-12-05T17:00:00+01:00",
+              author: "Claude",
+              subject: "Claude: vault_write_note A.md",
+            },
+          ]),
+        },
+      ],
+    })
+    expect(history.recordedTools).toEqual([])
+  })
+
   type HistoryStub = {
-    gitHistory: Pick<GitHistory, "recordWrite">
+    gitHistory: Pick<GitHistory, "recordWrite" | "noteHistory">
     describedCommits: CommitDescription[]
     recordedTools: string[]
   }
@@ -4712,7 +4778,15 @@ describe("write history", () => {
       recordedTools.push(description.trailers[0]?.[1] ?? "")
       return { result, outcome }
     }
-    return { gitHistory: { recordWrite }, describedCommits, recordedTools }
+    const noteHistory = async (): Promise<ReadonlyArray<NoteHistoryEntry>> => [
+      {
+        hash: "abc1234",
+        date: "2026-12-05T17:00:00+01:00",
+        author: "Claude",
+        subject: "Claude: vault_write_note A.md",
+      },
+    ]
+    return { gitHistory: { recordWrite, noteHistory }, describedCommits, recordedTools }
   }
 
   const createTempVault = async (): Promise<string> => {
@@ -4723,7 +4797,7 @@ describe("write history", () => {
 
   const registerWithHistory = (params: {
     vaultPath: string
-    gitHistory: Pick<GitHistory, "recordWrite">
+    gitHistory: Pick<GitHistory, "recordWrite" | "noteHistory">
     env?: Record<string, string>
     clientNames?: Readonly<Record<string, string>>
   }): RegisterToolCall[] => {
@@ -4831,7 +4905,7 @@ describe("write history", () => {
     }
     const registered = registerWithHistory({
       vaultPath: vault,
-      gitHistory: { recordWrite },
+      gitHistory: { recordWrite, noteHistory: async () => [] },
       env: { GIT_HISTORY_REQUIRED: "true" },
     })
 

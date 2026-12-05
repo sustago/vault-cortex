@@ -21,6 +21,7 @@ import {
   UnkeepableOpeningBlockError,
   UnsupportedPropertiesBlockError,
 } from "../../obsidian-markdown/frontmatter.js"
+import type { GitHistory } from "../../vault-operations/git-history.js"
 
 // Zod's base object config would add an index signature to handler args, so a
 // misspelled parameter name would still compile
@@ -61,6 +62,13 @@ export const createStrictInputObject = <Shape extends z.ZodRawShape>(
   })
 }
 
+/** The vault history every write tool call is recorded in. */
+export type WriteHistory = {
+  gitHistory: Pick<GitHistory, "recordWrite" | "noteHistory">
+  /** The name an OAuth client registered under, looked up by its client id. */
+  resolveClientName: (clientId: string) => Promise<string | undefined>
+}
+
 export type ToolRegistrationContext = ToolAvailability &
   SafeHandlers & {
     registerTool: RegisterGatedTool
@@ -69,6 +77,8 @@ export type ToolRegistrationContext = ToolAvailability &
     pdfExtractor: PdfExtractor
     logger: Logger
     config: VaultConfig
+    /** Set when GIT_HISTORY_ENABLED is on and the server is not read-only. */
+    history: WriteHistory | undefined
   }
 
 // Five frontmatter keys are promoted to top-level fields on NoteMetadata and
