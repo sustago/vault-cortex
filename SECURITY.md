@@ -30,6 +30,7 @@ notes below describe what the maintainer uses.
   both judge a path under any spelling the filesystem opens.
   `READONLY_MODE=true` removes every vault-writing tool from the server
   entirely
+- **Vault history** (opt-in, `GIT_HISTORY_ENABLED`) — a git repository outside the vault holding the content history of the vault; see [Vault history](#vault-history)
 - **Docker image** — two targets from one Dockerfile: `local` (`:latest`,
   tini + MCP server) and `remote` (`:remote`, s6-overlay supervising
   obsidian-sync + MCP server in a single container, sharing a `/vault`
@@ -168,6 +169,15 @@ mechanism-level detail.
   input schema still names it.
 - Unknown tool names stop the server at startup rather than silently
   disabling nothing.
+
+### Vault history
+
+- The history directory (`/data/vault-history.git` by default) holds the full content history of the vault, deleted and overwritten notes included. Protect `/data` like the vault itself; volume snapshots and backups of `/data` include it.
+- The repository pushed to `GIT_HISTORY_REMOTE` must be private, because it carries that same history.
+- Use a GitHub deploy key scoped to that single repository, with write access, as `GIT_HISTORY_SSH_KEY_FILE`, and keep the key file readable only by the server's user.
+- The remote's host key is accepted on first contact and pinned in `known_hosts` inside the history directory (trust on first use), so make the first connection from a network you trust.
+- Logs say only whether a remote is set, never its URL. Commit trailers record paths and structural arguments, never note text.
+- `/healthz` reports only `ok` or `degraded` for the history, with no paths or error detail.
 
 ### TOCTOU race prevention
 

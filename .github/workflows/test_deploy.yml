@@ -273,6 +273,12 @@ jobs:
           MAX_FILE_BYTES: ${{ vars.MAX_FILE_BYTES }}
           MAX_IMAGE_OUTPUT_BYTES: ${{ vars.MAX_IMAGE_OUTPUT_BYTES }}
           MAX_PDF_RENDER_PAGES: ${{ vars.MAX_PDF_RENDER_PAGES }}
+          GIT_HISTORY_ENABLED: ${{ vars.GIT_HISTORY_ENABLED }}
+          GIT_HISTORY_EXCLUDE: ${{ vars.GIT_HISTORY_EXCLUDE }}
+          GIT_HISTORY_REQUIRED: ${{ vars.GIT_HISTORY_REQUIRED }}
+          GIT_HISTORY_REMOTE: ${{ vars.GIT_HISTORY_REMOTE }}
+          GIT_HISTORY_SSH_KEY_FILE: ${{ vars.GIT_HISTORY_SSH_KEY_FILE }}
+          GIT_HISTORY_PUSH_INTERVAL: ${{ vars.GIT_HISTORY_PUSH_INTERVAL }}
         run: |
           umask 077
           cat > "$RUNNER_TEMP/lightsail.env" <<EOF
@@ -318,6 +324,12 @@ jobs:
           if [ -n "$MAX_FILE_BYTES" ]; then echo "MAX_FILE_BYTES=$MAX_FILE_BYTES" >> "$RUNNER_TEMP/lightsail.env"; fi
           if [ -n "$MAX_IMAGE_OUTPUT_BYTES" ]; then echo "MAX_IMAGE_OUTPUT_BYTES=$MAX_IMAGE_OUTPUT_BYTES" >> "$RUNNER_TEMP/lightsail.env"; fi
           if [ -n "$MAX_PDF_RENDER_PAGES" ]; then echo "MAX_PDF_RENDER_PAGES=$MAX_PDF_RENDER_PAGES" >> "$RUNNER_TEMP/lightsail.env"; fi
+          if [ -n "$GIT_HISTORY_ENABLED" ]; then echo "GIT_HISTORY_ENABLED=$GIT_HISTORY_ENABLED" >> "$RUNNER_TEMP/lightsail.env"; fi
+          if [ -n "$GIT_HISTORY_EXCLUDE" ]; then echo "GIT_HISTORY_EXCLUDE=$GIT_HISTORY_EXCLUDE" >> "$RUNNER_TEMP/lightsail.env"; fi
+          if [ -n "$GIT_HISTORY_REQUIRED" ]; then echo "GIT_HISTORY_REQUIRED=$GIT_HISTORY_REQUIRED" >> "$RUNNER_TEMP/lightsail.env"; fi
+          if [ -n "$GIT_HISTORY_REMOTE" ]; then echo "GIT_HISTORY_REMOTE=$GIT_HISTORY_REMOTE" >> "$RUNNER_TEMP/lightsail.env"; fi
+          if [ -n "$GIT_HISTORY_SSH_KEY_FILE" ]; then echo "GIT_HISTORY_SSH_KEY_FILE=$GIT_HISTORY_SSH_KEY_FILE" >> "$RUNNER_TEMP/lightsail.env"; fi
+          if [ -n "$GIT_HISTORY_PUSH_INTERVAL" ]; then echo "GIT_HISTORY_PUSH_INTERVAL=$GIT_HISTORY_PUSH_INTERVAL" >> "$RUNNER_TEMP/lightsail.env"; fi
 
       - name: Ship compose + .env to instance
         env:
