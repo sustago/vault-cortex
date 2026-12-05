@@ -1,0 +1,6 @@
+apiVersion: v2
+name: vault-cortex
+description: Obsidian vault as a remote MCP server (vault-cortex fork with git history)
+type: application
+version: 0.1.0
+appVersion: "1.2.4-git.1"

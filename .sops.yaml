@@ -1,0 +1,9 @@
+# SOPS-Konfiguration: verschlüsselt die Helm-Secret-Values mit age.
+#
+# Private Key: Passwort-Manager ("SOPS age – vault-cortex prod") und GitHub
+# Secret SOPS_AGE_KEY_PROD, nie im Repo.
+#
+# Secret bearbeiten:  sops k8s/helm/secrets_prod.enc.yaml
+creation_rules:
+  - path_regex: k8s/helm/secrets_prod\.enc\.yaml$
+    age: age1p2qjyh2559andquyplx074l3s49l0q2m547s8f552ua8zdxs03tqjfe863

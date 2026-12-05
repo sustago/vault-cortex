@@ -1,0 +1,168 @@
+# Fork-only: builds the `remote` image as <upstream-version>-git.<n> and deploys
+# it to the Sustago cluster. Upstream's own workflows (ci.yml etc.) stay as they
+# are. Release: tag `v<upstream-version>-git.<n>` on main and push the tag.
+name: Fork Build & Deploy
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+-git.[0-9]+"]
+
+concurrency:
+  group: fork-deploy
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/sustago/vault-cortex
+  NAMESPACE: mcp-servers
+  RELEASE: vault-cortex
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Restore npm cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: npm-${{ runner.os }}-
+
+      - run: npm ci
+      - run: npm run build:server
+      - run: npm test
+
+  image-meta:
+    name: Image Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag against the upstream version
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          UPSTREAM_VERSION="$(node -p "require('./package.json').version")"
+          case "$TAG" in
+            "${UPSTREAM_VERSION}-git."*) ;;
+            *)
+              echo "::error::Tag $TAG does not start with the upstream version ${UPSTREAM_VERSION}-git."
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & Push Image
+    needs: [test, image-meta]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: remote
+          platforms: linux/amd64
+          # A plain single-platform manifest: the tag and the pinned digest name
+          # the same object, so cleaning untagged versions can never remove
+          # what the deployment pins.
+          provenance: false
+          sbom: false
+          push: true
+          tags: ${{ env.IMAGE }}:${{ needs.image-meta.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=remote
+          cache-to: type=gha,mode=max,scope=remote
+
+  deploy:
+    name: Deploy
+    needs: [image-meta, build]
+    runs-on: ubuntu-latest
+    # contents: write for the tag write-back at the end of this job.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install SOPS
+        run: |
+          curl -sSfL https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64 -o /tmp/sops
+          echo "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b  /tmp/sops" | sha256sum -c -
+          sudo install -m 0755 /tmp/sops /usr/local/bin/sops
+
+      - name: Decrypt Helm secrets
+        # Deliberately no echo/cat/set -x: the decrypted values must never reach
+        # the Actions log. sops writes straight to a 0600 file consumed by helm.
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY_PROD }}
+        run: |
+          umask 077
+          sops -d k8s/helm/secrets_prod.enc.yaml > k8s/helm/secrets.dec.yaml
+
+      - name: Deploy with Helm
+        uses: WyriHaximus/github-action-helm3@v4
+        with:
+          # --wait with a long timeout: the first boot runs a full Obsidian Sync
+          # and the index rebuild before /healthz answers.
+          exec: |
+            cd k8s/helm && helm upgrade --install ${{ env.RELEASE }} . \
+              -n ${{ env.NAMESPACE }} --create-namespace \
+              -f values_base.yaml \
+              -f values_prod.yaml \
+              -f secrets.dec.yaml \
+              --set image.tag=${{ needs.image-meta.outputs.tag }} \
+              --set image.digest=${{ needs.build.outputs.digest }} \
+              --wait --timeout 20m
+          kubeconfig: "${{ secrets.KUBECONFIG_RAW }}"
+          overrule_existing_kubeconfig: "true"
+
+      - name: Shred decrypted secrets
+        if: always()
+        run: rm -f k8s/helm/secrets.dec.yaml
+
+      - name: Commit resolved image tag and digest back to main
+        # Last step: pure git housekeeping that must never break a deploy. A
+        # Helm-only redeploy (helm-sync.yml) reads tag and digest from
+        # values_prod.yaml, so they must match what runs in the cluster.
+        # checkout -f: a re-run finds main already pinned and the working tree
+        # modified by the steps above.
+        run: |
+          TAG="${{ needs.image-meta.outputs.tag }}"
+          DIGEST="${{ needs.build.outputs.digest }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -f -B main FETCH_HEAD
+          sed -i "s/^  tag: \".*\"/  tag: \"${TAG}\"/; s/^  digest: \".*\"/  digest: \"${DIGEST}\"/" k8s/helm/values_prod.yaml
+          if git diff --quiet; then
+            echo "main already pins ${TAG}."
+          else
+            git add k8s/helm/values_prod.yaml
+            git commit -m "☸️ Pin image to ${TAG} [skip ci]"
+            git push origin HEAD:main
+          fi

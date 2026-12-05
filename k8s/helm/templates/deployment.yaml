@@ -1,0 +1,133 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vault-cortex.fullname" . }}
+  labels:
+    {{- include "vault-cortex.labels" . | nindent 4 }}
+spec:
+  # One replica only: one Obsidian Sync device, one SQLite index, one git history.
+  replicas: 1
+  # Recreate, never RollingUpdate: two pods on the same vault would both sync
+  # and both write the RWO volume.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "vault-cortex.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "vault-cortex.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # s6-overlay's /init runs as root and drops both services to UID/GID 1000
+      # (PUID/PGID); the image needs a writable root filesystem and the
+      # CHOWN/SETUID/SETGID capabilities, so no restrictive container context.
+      # fsGroup makes the deploy key readable for the obsidian user; ssh accepts
+      # a group-readable key because the file is owned by root.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: vault-cortex
+          image: {{ include "vault-cortex.image" . | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: STORAGE_ROOT
+              value: /persist
+            - name: PUBLIC_URL
+              value: {{ required "publicUrl is required" .Values.publicUrl | quote }}
+            - name: VAULT_NAME
+              value: {{ required "vault.name is required" .Values.vault.name | quote }}
+            - name: DEVICE_NAME
+              value: {{ .Values.vault.deviceName | quote }}
+            - name: CONFLICT_STRATEGY
+              value: {{ .Values.vault.conflictStrategy | quote }}
+            - name: SYNC_MODE
+              value: {{ .Values.vault.syncMode | quote }}
+            {{- if .Values.vault.protectedPaths }}
+            - name: PROTECTED_PATHS
+              value: {{ .Values.vault.protectedPaths | quote }}
+            {{- end }}
+            - name: TZ
+              value: {{ .Values.timezone | quote }}
+            - name: TRUST_PROXY_HOPS
+              value: {{ .Values.trustProxyHops | quote }}
+            - name: TRUST_FORWARDED_HOPS
+              value: {{ .Values.trustForwardedHops | quote }}
+            {{- range $name, $value := .Values.features }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            - name: GIT_HISTORY_ENABLED
+              value: {{ .Values.gitHistory.enabled | quote }}
+            - name: GIT_HISTORY_REQUIRED
+              value: {{ .Values.gitHistory.required | quote }}
+            {{- if .Values.gitHistory.exclude }}
+            - name: GIT_HISTORY_EXCLUDE
+              value: {{ .Values.gitHistory.exclude | quote }}
+            {{- end }}
+            {{- if .Values.gitHistory.remote }}
+            - name: GIT_HISTORY_REMOTE
+              value: {{ .Values.gitHistory.remote | quote }}
+            - name: GIT_HISTORY_PUSH_INTERVAL
+              value: {{ .Values.gitHistory.pushIntervalSeconds | quote }}
+            - name: GIT_HISTORY_SSH_KEY_FILE
+              value: /secrets/history/deploy_key
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "vault-cortex.fullname" . }}
+          volumeMounts:
+            - name: storage
+              mountPath: /persist
+            {{- if .Values.gitHistory.remote }}
+            - name: history-key
+              mountPath: /secrets/history
+              readOnly: true
+            {{- end }}
+          # The port opens only after the first full Obsidian Sync and the
+          # search index rebuild, so a first boot of a large vault takes
+          # minutes; the startup probe allows 15.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 90
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: storage
+          persistentVolumeClaim:
+            claimName: {{ include "vault-cortex.fullname" . }}-storage
+        {{- if .Values.gitHistory.remote }}
+        - name: history-key
+          secret:
+            secretName: {{ include "vault-cortex.fullname" . }}-history-key
+            defaultMode: 0440
+        {{- end }}

@@ -1,0 +1,68 @@
+# Fork-only: redeploys the chart when only k8s/ changed on main, with the image
+# tag and digest pinned in values_prod.yaml (written back by fork-deploy.yml).
+name: Fork Helm Sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "k8s/**"
+  workflow_dispatch:
+
+concurrency:
+  group: fork-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for a released image
+        id: pinned
+        # Until the first tag release has written a digest back, there is no
+        # image to deploy: skip instead of rolling out a tag that was never built.
+        run: |
+          DIGEST="$(yq '.image.digest' k8s/helm/values_prod.yaml)"
+          if [ -n "$DIGEST" ] && [ "$DIGEST" != "null" ]; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No image digest pinned in values_prod.yaml yet; skipping the Helm sync."
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install SOPS
+        if: steps.pinned.outputs.released == 'true'
+        run: |
+          curl -sSfL https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64 -o /tmp/sops
+          echo "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b  /tmp/sops" | sha256sum -c -
+          sudo install -m 0755 /tmp/sops /usr/local/bin/sops
+
+      - name: Decrypt Helm secrets
+        if: steps.pinned.outputs.released == 'true'
+        # Deliberately no echo/cat/set -x: the decrypted values must never reach the log.
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY_PROD }}
+        run: |
+          umask 077
+          sops -d k8s/helm/secrets_prod.enc.yaml > k8s/helm/secrets.dec.yaml
+
+      - name: Deploy with Helm
+        if: steps.pinned.outputs.released == 'true'
+        uses: WyriHaximus/github-action-helm3@v4
+        with:
+          exec: |
+            cd k8s/helm && helm upgrade --install vault-cortex . \
+              -n mcp-servers --create-namespace \
+              -f values_base.yaml \
+              -f values_prod.yaml \
+              -f secrets.dec.yaml \
+              --wait --timeout 20m
+          kubeconfig: "${{ secrets.KUBECONFIG_RAW }}"
+          overrule_existing_kubeconfig: "true"
+
+      - name: Shred decrypted secrets
+        if: always()
+        run: rm -f k8s/helm/secrets.dec.yaml
