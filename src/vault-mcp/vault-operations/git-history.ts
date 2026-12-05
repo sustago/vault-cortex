@@ -55,6 +55,8 @@ export type GitHistoryOptions = {
   required: boolean
   /** The git executable; defaults to `git` on PATH. */
   gitBinary?: string
+  /** Where to push the history; unset means the history stays local. */
+  push?: { remote: string; sshKeyFile?: string }
 }
 
 type HistoryStatus = "ok" | "degraded"
@@ -71,6 +73,12 @@ export type GitHistory = {
     run: () => Promise<T>,
     logger: Logger,
   ) => Promise<RecordedWrite<T>>
+  /** Pushes the current commit to the remote's main branch when it moved
+   *  since the last successful push. Never throws. */
+  pushIfChanged: (logger: Logger) => Promise<"pushed" | "unchanged" | "failed">
+  /** Calls pushIfChanged every `intervalSeconds`, off the request path. */
+  startPushSchedule: (params: { intervalSeconds: number }, logger: Logger) => void
+  stop: () => void
   status: () => HistoryStatus
 }
 
@@ -169,11 +177,35 @@ const renderExcludeFile = (params: {
   return [...keptLines, ...block, ""].join("\n")
 }
 
+/** Single-quotes a value for the shell git runs GIT_SSH_COMMAND through. */
+const shellQuote = (value: string): string => {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+/** The ssh command for a push with a deploy key. Host keys are accepted on
+ *  first contact and pinned in a file beside the history, which lives on the
+ *  persistent volume. */
+export const sshCommandFor = (params: { keyFile: string; knownHostsFile: string }): string => {
+  return [
+    "ssh",
+    `-i ${shellQuote(params.keyFile)}`,
+    "-o IdentitiesOnly=yes",
+    "-o StrictHostKeyChecking=accept-new",
+    `-o UserKnownHostsFile=${shellQuote(params.knownHostsFile)}`,
+  ].join(" ")
+}
+
 export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
   const { gitDir, workTree, excludePatterns } = options
   const gitBinary = options.gitBinary ?? "git"
   // The last operation's outcome; read by status() and set by every operation.
-  let currentStatus: HistoryStatus = "ok"
+  let commitStatus: HistoryStatus = "ok"
+  // The last push's outcome, kept apart so a working push never hides a
+  // failing commit.
+  let pushStatus: HistoryStatus = "ok"
+  // The commit the remote's main branch holds since the last successful push.
+  let lastPushedCommit: string | undefined
+  let pushTimer: NodeJS.Timeout | undefined
   // Set when a write's own commit failed, so the next commit of external
   // changes says it also holds that write.
   let unrecordedWritePending = false
@@ -200,6 +232,7 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
   const runGit = async (
     args: ReadonlyArray<string>,
     author: GitIdentity = HISTORY_COMMITTER,
+    extraEnv: Readonly<Record<string, string>> = {},
   ): Promise<string> => {
     const subcommand = args[0] ?? ""
 
@@ -218,7 +251,7 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
           ...args,
         ],
         {
-          env: gitEnv(author),
+          env: { ...gitEnv(author), ...extraEnv },
           cwd: workTree,
           timeout: GIT_TIMEOUT_MS,
           maxBuffer: GIT_MAX_BUFFER_BYTES,
@@ -306,9 +339,9 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
       try {
         await ensureRepository()
         await commitExternalChanges()
-        currentStatus = "ok"
+        commitStatus = "ok"
       } catch (error) {
-        currentStatus = "degraded"
+        commitStatus = "degraded"
         logger.warn("git_history_failed", { operation: "init", error: describeError(error) })
       }
     })
@@ -318,10 +351,10 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
     try {
       if (!existsSync(join(gitDir, "HEAD"))) await ensureRepository()
       await commitExternalChanges()
-      currentStatus = "ok"
+      commitStatus = "ok"
       return true
     } catch (error) {
-      currentStatus = "degraded"
+      commitStatus = "degraded"
       logger.warn("git_history_failed", {
         operation: "commit-before-write",
         error: describeError(error),
@@ -340,7 +373,7 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
       const committed = await commitStaged(description)
       return committed ? "recorded" : "unchanged"
     } catch (error) {
-      currentStatus = "degraded"
+      commitStatus = "degraded"
       unrecordedWritePending = true
       logger.warn("git_history_failed", {
         operation: "commit-after-write",
@@ -368,9 +401,78 @@ export const createGitHistory = (options: GitHistoryOptions): GitHistory => {
     })
   }
 
+  const readHeadCommit = async (): Promise<string | undefined> => {
+    return withFileLock(gitDir, async () => {
+      const output = await runGit(["rev-list", "--max-count=1", "--all"])
+      return output.trim() || undefined
+    })
+  }
+
+  const pushEnv = (sshKeyFile: string | undefined): Record<string, string> => {
+    if (!sshKeyFile) return {}
+    return {
+      GIT_SSH_COMMAND: sshCommandFor({
+        keyFile: sshKeyFile,
+        knownHostsFile: join(gitDir, "known_hosts"),
+      }),
+    }
+  }
+
+  const pushIfChanged = async (logger: Logger): Promise<"pushed" | "unchanged" | "failed"> => {
+    const { push } = options
+
+    if (!push) return "unchanged"
+
+    try {
+      const headCommit = await readHeadCommit()
+
+      if (!headCommit || headCommit === lastPushedCommit) return "unchanged"
+
+      // Outside the history lock: a push only reads objects, and pushing a
+      // fixed commit keeps a commit made meanwhile for the next push.
+      await runGit(
+        ["push", "--quiet", push.remote, `${headCommit}:refs/heads/main`],
+        HISTORY_COMMITTER,
+        pushEnv(push.sshKeyFile),
+      )
+      lastPushedCommit = headCommit
+      pushStatus = "ok"
+      logger.info("git_history_pushed", { commit: headCommit })
+      return "pushed"
+    } catch (error) {
+      pushStatus = "degraded"
+      logger.warn("git_history_failed", { operation: "push", error: describeError(error) })
+      return "failed"
+    }
+  }
+
+  // The push in progress, so a slow push is never overlapped by the next tick.
+  let pushInFlight: Promise<unknown> | undefined
+
+  const startPushSchedule = (params: { intervalSeconds: number }, logger: Logger): void => {
+    if (!options.push || pushTimer) return
+
+    pushTimer = setInterval(() => {
+      if (pushInFlight) return
+      pushInFlight = pushIfChanged(logger).finally(() => {
+        pushInFlight = undefined
+      })
+    }, params.intervalSeconds * 1000)
+    // The schedule must never keep the process alive on shutdown.
+    pushTimer.unref()
+  }
+
+  const stop = (): void => {
+    clearInterval(pushTimer)
+    pushTimer = undefined
+  }
+
   return {
     init,
     recordWrite,
-    status: () => currentStatus,
+    pushIfChanged,
+    startPushSchedule,
+    stop,
+    status: () => (commitStatus === "ok" && pushStatus === "ok" ? "ok" : "degraded"),
   }
 }

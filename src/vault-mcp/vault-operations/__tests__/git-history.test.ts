@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { promisify } from "node:util"
-import { createGitHistory, HistoryUnavailableError } from "../git-history.js"
+import { createGitHistory, HistoryUnavailableError, sshCommandFor } from "../git-history.js"
 import type {
   CommitDescription,
   GitHistory,
@@ -438,5 +438,92 @@ describe("gitHistory.recordWrite", () => {
       "sync: initial snapshot",
     ])
     expect(history.status()).toBe("ok")
+  })
+})
+
+/** An empty bare repository standing in for the push remote. */
+const createBareRemote = async (): Promise<string> => {
+  const root = await mkdtemp(join(tmpdir(), "git-history-remote-"))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+  const remote = join(root, "history.git")
+  await execFileAsync("git", ["init", "--quiet", "--bare", remote])
+  return remote
+}
+
+const remoteHead = async (remote: string): Promise<string> => {
+  const { stdout } = await execFileAsync("git", ["--git-dir", remote, "rev-parse", "main"])
+  return stdout.trim()
+}
+
+describe("gitHistory.pushIfChanged", () => {
+  it("pushes the current commit to main on the remote", async () => {
+    const remote = await createBareRemote()
+    const { repo, history } = await createInitializedHistory({ push: { remote } })
+
+    const outcome = await history.pushIfChanged(logger)
+
+    expect(outcome).toBe("pushed")
+    expect(await remoteHead(remote)).toBe((await gitOutput(repo, ["rev-parse", "HEAD"])).trim())
+  })
+
+  it("does nothing when no commit was made since the last push", async () => {
+    const remote = await createBareRemote()
+    const { history } = await createInitializedHistory({ push: { remote } })
+    await history.pushIfChanged(logger)
+
+    expect(await history.pushIfChanged(logger)).toBe("unchanged")
+  })
+
+  it("pushes again after a new commit", async () => {
+    const remote = await createBareRemote()
+    const { repo, history } = await createInitializedHistory({ push: { remote } })
+    await history.pushIfChanged(logger)
+    await history.recordWrite(
+      { describe: describeClaudeWrite(["ai.md"]) },
+      async () => {
+        await writeVaultFile(repo.vault, "ai.md", "a")
+        return "done"
+      },
+      logger,
+    )
+
+    expect(await history.pushIfChanged(logger)).toBe("pushed")
+    expect(await remoteHead(remote)).toBe((await gitOutput(repo, ["rev-parse", "HEAD"])).trim())
+  })
+
+  it("marks the history degraded when the push fails, without throwing", async () => {
+    const { history } = await createInitializedHistory({
+      push: { remote: "/nonexistent/history.git" },
+    })
+
+    expect(await history.pushIfChanged(logger)).toBe("failed")
+    expect(history.status()).toBe("degraded")
+  })
+
+  it("reports ok again once a failed push succeeds", async () => {
+    const remote = await createBareRemote()
+    const { history } = await createInitializedHistory({ push: { remote } })
+    await rm(remote, { recursive: true, force: true })
+    await history.pushIfChanged(logger)
+    await execFileAsync("git", ["init", "--quiet", "--bare", remote])
+
+    expect(await history.pushIfChanged(logger)).toBe("pushed")
+    expect(history.status()).toBe("ok")
+  })
+})
+
+describe("sshCommandFor", () => {
+  it("pins the deploy key and keeps the host keys beside the history", () => {
+    expect(
+      sshCommandFor({ keyFile: "/secrets/deploy key", knownHostsFile: "/data/h.git/known_hosts" }),
+    ).toBe(
+      "ssh -i '/secrets/deploy key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='/data/h.git/known_hosts'",
+    )
+  })
+
+  it("quotes a single quote in a path", () => {
+    expect(sshCommandFor({ keyFile: "/k'ey", knownHostsFile: "/kh" })).toBe(
+      "ssh -i '/k'\\''ey' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='/kh'",
+    )
   })
 })
