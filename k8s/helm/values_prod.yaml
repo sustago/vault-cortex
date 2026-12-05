@@ -1,0 +1,14 @@
+image:
+  tag: "1.2.4-git.1"
+  digest: ""
+
+publicUrl: https://vault-cortex.sustago.de
+
+vault:
+  name: Cortex
+
+gitHistory:
+  remote: git@github.com:tmechsner/obsidian-history.git
+
+ingress:
+  host: vault-cortex.sustago.de

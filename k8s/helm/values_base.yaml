@@ -1,0 +1,84 @@
+image:
+  repository: ghcr.io/tmechsner/vault-cortex
+  # Set per environment (values_prod.yaml); CI pins tag and digest after a build.
+  tag: ""
+  digest: ""
+
+imagePullSecrets: []
+
+service:
+  port: 8000
+
+# Bare origin, no path: the OAuth issuer and the MCP resource URL derive from it.
+publicUrl: ""
+
+vault:
+  name: ""
+  deviceName: vault-cortex-k8s
+  conflictStrategy: merge
+  syncMode: bidirectional
+  # Unset keeps the upstream default (the memory folder and the daily notes
+  # folder can't be deleted or moved). Comma-separated folders replace it.
+  protectedPaths: ""
+
+timezone: Europe/Berlin
+
+# Traefik (externalTrafficPolicy: Local) appends the real client IP as the last
+# X-Forwarded-For entry and writes no RFC 7239 Forwarded header.
+trustProxyHops: 1
+trustForwardedHops: 0
+
+# Plain feature switches, passed through as environment variables.
+features:
+  READONLY_MODE: "false"
+  MEMORY_ENABLED: "false"
+  FILE_TOOLS_ENABLED: "false"
+  EMBEDDING_ENABLED: "true"
+
+gitHistory:
+  enabled: true
+  required: false
+  # Attachments arrive only through Sync (file tools are off), so they would
+  # only grow the history.
+  exclude: "*.png,*.jpg,*.jpeg,*.gif,*.webp,*.heic,*.svg,*.pdf,*.mp3,*.m4a,*.wav,*.mp4,*.mov,*.webm,*.zip"
+  # git@github.com:owner/repo.git; empty keeps the history in the volume only.
+  remote: ""
+  pushIntervalSeconds: 300
+
+persistence:
+  storageClass: teutostack-ssd
+  # Vault, Sync state, search index, embedding models (~60 MB), logs and the
+  # git history.
+  size: 10Gi
+
+ingress:
+  enabled: true
+  className: nginx
+  host: ""
+  annotations:
+    kubernetes.io/tls-acme: "true"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+    # Streamable HTTP keeps GET /mcp open for server messages.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+
+networkPolicy:
+  enabled: true
+  ingressNamespace: ingress
+
+# Embedding and reranking run in-process via ONNX (one thread per model); the
+# docs name 2 GiB as the floor for semantic search and 4 GiB for large vaults.
+resources:
+  requests:
+    cpu: 250m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 3Gi
+
+# Filled from secrets_prod.enc.yaml (SOPS), never set here.
+secrets:
+  mcpAuthToken: ""
+  obsidianAuthToken: ""
+  vaultPassword: ""
+  historyDeployKey: ""

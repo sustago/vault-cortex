@@ -12,3 +12,5 @@ src/vault-mcp/mcp-core/__tests__/__snapshots__/
 *.sqlite
 CHANGELOG.md
 DOCKERHUB.md
+# Helm templates are Go templates, not YAML; the SOPS file is MAC-protected
+k8s/
