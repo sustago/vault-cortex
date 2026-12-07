@@ -1,6 +1,6 @@
 image:
-  tag: "1.2.4-git.1"
-  digest: ""
+  tag: "1.2.4-git.3"
+  digest: "sha256:ea122da19cd85618902b9c60dddeb116ab365291733af50a564f445d81570baf"
 
 publicUrl: https://vault-cortex.sustago.de
 
